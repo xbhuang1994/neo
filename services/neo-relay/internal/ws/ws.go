@@ -494,7 +494,7 @@ func (c *Conn) readFrame() (bool, byte, []byte, error) {
 func (c *Conn) writeFrame(op byte, payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if c.closed.Load() {
+	if c.closed.Load() || c.writePoisoned.Load() {
 		return ErrClosed
 	}
 	timeout := c.writeTimeout
@@ -545,9 +545,19 @@ func (c *Conn) writeFrameLocked(op byte, payload []byte, timeout time.Duration) 
 	_ = c.rwc.SetWriteDeadline(time.Now().Add(timeout))
 	_, err := c.rwc.Write(out)
 	if err != nil {
-		// Immediately poison and close on any write error (e.g. partial write timeout)
+		// Immediately poison writes on any write error (e.g. partial write timeout)
 		// so no subsequent write can corrupt RFC 6455 framing on the same TCP stream.
 		c.writePoisoned.Store(true)
+		var ne net.Error
+		if c.isClient && !(errors.As(err, &ne) && ne.Timeout()) {
+			// On a client connection, a non-timeout write error (e.g. EPIPE/ECONNRESET)
+			// often means the server already sent an OpClose frame and closed its write side.
+			// Half-close writes only so a concurrent ReadMessage() can still drain OpClose.
+			if cw, ok := c.rwc.(interface{ CloseWrite() error }); ok {
+				_ = cw.CloseWrite()
+			}
+			return err
+		}
 		c.closed.Store(true)
 		_ = c.closeUnderlying()
 		return err

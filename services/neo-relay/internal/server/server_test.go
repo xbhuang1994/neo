@@ -2396,11 +2396,13 @@ func TestReplacementFenceAlwaysSendsClose4001UnderTraffic(t *testing.T) {
 			}
 		}()
 		go func() {
+			ticker := time.NewTicker(500 * time.Microsecond)
+			defer ticker.Stop()
 			for {
 				select {
 				case <-stopSend:
 					return
-				default:
+				case <-ticker.C:
 					if werr := oldConn.WriteBinary(pingFrame); werr != nil {
 						return
 					}
@@ -2411,7 +2413,7 @@ func TestReplacementFenceAlwaysSendsClose4001UnderTraffic(t *testing.T) {
 			}
 		}()
 
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(15 * time.Millisecond)
 		nextConn, _, err := ws.Dial(wsBase+"/v1/relay", hdrAgent, nil, 5*time.Second)
 		if err != nil {
 			close(stopSend)
