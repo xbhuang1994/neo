@@ -25,6 +25,21 @@ const BLOCKED_ENV_VARS: &[&str] = &[
     "DYLD_FRAMEWORK_PATH",
 ];
 
+/// Files up to 1 MiB include both `content_b64` and `text` (~2.4 MiB JSON << 6 MiB wire budget),
+/// provided the JSON-encoded `text` itself also stays safely within the wire budget.
+const FS_READ_INLINE_TEXT_MAX_BYTES: usize = 1024 * 1024;
+/// Upper bound on JSON-encoded `text` length in `fs_read` so `content_b64` (~1.33 MiB) + `text`
+/// stays safely below `MAX_SAFE_RELAY_WIRE_BYTES` (6 MiB) even with 6x control-char escaping.
+const FS_READ_INLINE_TEXT_MAX_JSON_BYTES: usize = 3 * 1024 * 1024;
+/// Raw byte cap for a single `fs_read` RPC so base64 (~5.33 MiB) + JSON envelope fits well under
+/// the 6 MiB safe relay wire budget.
+const FS_READ_MAX_WIRE_RAW_BYTES: u64 = 4 * 1024 * 1024;
+/// Per-stream raw byte cap for `exec` stdout/stderr.
+const EXEC_MAX_WIRE_STREAM_BYTES: usize = 2 * 1024 * 1024;
+/// Combined JSON-serialized byte budget for `exec` `stdout` + `stderr` fields so heavy JSON
+/// escaping (2x-6x for quotes/backslashes/ANSI ESC/control chars) never blows the 6 MiB wire limit.
+const EXEC_MAX_JSON_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 struct TransferSession {
     staging_path: PathBuf,
@@ -388,7 +403,10 @@ impl Executor {
 
         let mut stdout_pipe = child.stdout.take();
         let mut stderr_pipe = child.stderr.take();
-        let max_out = policy.config().max_output_bytes;
+        let max_out = policy
+            .config()
+            .max_output_bytes
+            .min(EXEC_MAX_WIRE_STREAM_BYTES);
 
         let stdout_task = tokio::spawn(async move {
             let mut buf = Vec::new();
@@ -432,12 +450,17 @@ impl Executor {
         stdout_bytes.truncate(max_out);
         stderr_bytes.truncate(max_out);
 
+        let stdout_lossy = String::from_utf8_lossy(&stdout_bytes);
+        let stderr_lossy = String::from_utf8_lossy(&stderr_bytes);
+        let (stdout_bounded, stderr_bounded, json_truncated) =
+            bound_exec_json_output(&stdout_lossy, &stderr_lossy, EXEC_MAX_JSON_OUTPUT_BYTES);
+
         let result = json!({
             "exit_code": exit_code,
             "timed_out": timed_out,
-            "stdout": String::from_utf8_lossy(&stdout_bytes),
-            "stderr": String::from_utf8_lossy(&stderr_bytes),
-            "truncated": stdout_truncated || stderr_truncated,
+            "stdout": stdout_bounded,
+            "stderr": stderr_bounded,
+            "truncated": stdout_truncated || stderr_truncated || json_truncated,
         });
 
         if timed_out {
@@ -546,12 +569,10 @@ impl Executor {
             .ok_or("fs_read requires 'path'")?;
         let path = policy.validate_path(raw_path, true)?;
         let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
-        let max_limit = policy.config().max_output_bytes as u64;
-        let limit = params
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(max_limit)
-            .min(max_limit);
+        let policy_max_limit = policy.config().max_output_bytes as u64;
+        let max_limit = policy_max_limit.min(FS_READ_MAX_WIRE_RAW_BYTES);
+        let requested_limit = params.get("limit").and_then(|v| v.as_u64());
+        let limit = requested_limit.unwrap_or(max_limit).min(max_limit);
 
         let mut file = tokio::fs::File::open(&path)
             .await
@@ -572,7 +593,17 @@ impl Executor {
             .await
             .map_err(|e| format!("read error: {e}"))?;
         let eof = offset.saturating_add(buf.len() as u64) >= total_size;
-        let text = std::str::from_utf8(&buf).ok().map(|s| s.to_string());
+        let truncated = !eof && requested_limit.map(|r| r > max_limit).unwrap_or(true);
+        // Emit both `content_b64` and `text` up to 1 MiB (when valid UTF-8 and JSON-encoded text
+        // fits comfortably inside the 6 MiB wire budget); omit redundant `text` only above 1 MiB.
+        let text = if buf.len() <= FS_READ_INLINE_TEXT_MAX_BYTES {
+            std::str::from_utf8(&buf)
+                .ok()
+                .filter(|s| json_encoded_str_len(s) <= FS_READ_INLINE_TEXT_MAX_JSON_BYTES)
+                .map(|s| s.to_string())
+        } else {
+            None
+        };
 
         Ok(json!({
             "path": path.to_string_lossy(),
@@ -580,6 +611,7 @@ impl Executor {
             "offset": offset,
             "bytes_read": buf.len(),
             "eof": eof,
+            "truncated": truncated,
             "content_b64": STANDARD.encode(&buf),
             "text": text,
         }))
@@ -841,6 +873,58 @@ impl Executor {
             "path": pkg_path.to_string_lossy(),
         }))
     }
+}
+
+fn json_char_encoded_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+fn json_encoded_str_len(s: &str) -> usize {
+    2 + s.chars().map(json_char_encoded_len).sum::<usize>()
+}
+
+fn truncate_str_to_json_budget(s: &str, max_json_bytes: usize) -> (&str, bool) {
+    if max_json_bytes < 2 {
+        return ("", !s.is_empty());
+    }
+    let mut used = 2usize;
+    for (idx, ch) in s.char_indices() {
+        let ch_len = json_char_encoded_len(ch);
+        if used + ch_len > max_json_bytes {
+            return (&s[..idx], true);
+        }
+        used += ch_len;
+    }
+    (s, false)
+}
+
+fn bound_exec_json_output<'a>(
+    stdout: &'a str,
+    stderr: &'a str,
+    max_combined_json_bytes: usize,
+) -> (&'a str, &'a str, bool) {
+    let stdout_json_len = json_encoded_str_len(stdout);
+    let stderr_json_len = json_encoded_str_len(stderr);
+    if stdout_json_len.saturating_add(stderr_json_len) <= max_combined_json_bytes {
+        return (stdout, stderr, false);
+    }
+
+    let half = max_combined_json_bytes / 2;
+    let (stdout_budget, stderr_budget) = if stdout_json_len <= half {
+        (stdout_json_len, max_combined_json_bytes - stdout_json_len)
+    } else if stderr_json_len <= half {
+        (max_combined_json_bytes - stderr_json_len, stderr_json_len)
+    } else {
+        (half, max_combined_json_bytes - half)
+    };
+
+    let (out_trimmed, out_trunc) = truncate_str_to_json_budget(stdout, stdout_budget);
+    let (err_trimmed, err_trunc) = truncate_str_to_json_budget(stderr, stderr_budget);
+    (out_trimmed, err_trimmed, out_trunc || err_trunc)
 }
 
 pub async fn compute_file_sha256(path: &Path) -> Result<String, String> {
@@ -1394,5 +1478,175 @@ max_exec_timeout_sec = 5
         assert!(!shared.read().unwrap().is_unrestricted());
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn fs_read_enforces_wire_budget_and_omits_redundant_text_for_large_files() {
+        use crate::protocol::MAX_SAFE_RELAY_WIRE_BYTES;
+
+        let ws = make_test_workspace("fs_read_budget");
+        let policy = Arc::new(RwLock::new(
+            Policy::from_preset(
+                SandboxLevel::Unrestricted,
+                vec![ws.to_string_lossy().into_owned()],
+                false,
+            )
+            .unwrap(),
+        ));
+        let exec = Executor::new(policy, None);
+
+        // 1. Small and medium UTF-8 files up to 1 MiB emit BOTH content_b64 and text.
+        let small = ws.join("small.txt");
+        let small_data = "a".repeat(16 * 1024);
+        std::fs::write(&small, &small_data).unwrap();
+        let r_small = exec
+            .dispatch("fs_read", &json!({"path": small.to_string_lossy()}), None)
+            .await;
+        assert_eq!(r_small["ok"], true);
+        assert_eq!(r_small["result"]["eof"], true);
+        assert_eq!(r_small["result"]["truncated"], false);
+        assert_eq!(r_small["result"]["text"].as_str(), Some(small_data.as_str()));
+        assert_eq!(
+            STANDARD
+                .decode(r_small["result"]["content_b64"].as_str().unwrap())
+                .unwrap(),
+            small_data.as_bytes()
+        );
+
+        let med = ws.join("medium_1mib.txt");
+        let med_data = "b".repeat(1024 * 1024);
+        std::fs::write(&med, &med_data).unwrap();
+        let r_med = exec
+            .dispatch("fs_read", &json!({"path": med.to_string_lossy()}), None)
+            .await;
+        assert_eq!(r_med["ok"], true);
+        assert_eq!(r_med["result"]["eof"], true);
+        assert_eq!(r_med["result"]["truncated"], false);
+        assert_eq!(r_med["result"]["text"].as_str(), Some(med_data.as_str()));
+        assert_eq!(
+            STANDARD
+                .decode(r_med["result"]["content_b64"].as_str().unwrap())
+                .unwrap(),
+            med_data.as_bytes()
+        );
+        let med_json_len = serde_json::to_vec(&r_med).unwrap().len();
+        assert!(
+            med_json_len < MAX_SAFE_RELAY_WIRE_BYTES,
+            "1 MiB fs_read JSON {med_json_len} exceeded safe wire limit {MAX_SAFE_RELAY_WIRE_BYTES}"
+        );
+
+        // 2. File > 1 MiB (e.g. 1.2 MiB): omits redundant `text`, keeps full `content_b64`.
+        let over_1m = ws.join("over_1mib.txt");
+        let over_1m_data = "c".repeat(1200 * 1024);
+        std::fs::write(&over_1m, &over_1m_data).unwrap();
+        let r_over = exec
+            .dispatch("fs_read", &json!({"path": over_1m.to_string_lossy()}), None)
+            .await;
+        assert_eq!(r_over["ok"], true);
+        assert_eq!(r_over["result"]["eof"], true);
+        assert_eq!(r_over["result"]["truncated"], false);
+        assert!(r_over["result"]["text"].is_null());
+        assert_eq!(
+            STANDARD
+                .decode(r_over["result"]["content_b64"].as_str().unwrap())
+                .unwrap(),
+            over_1m_data.as_bytes()
+        );
+
+        // 3. Large file (5 MiB > 4 MiB wire raw cap under 8 MiB unrestricted policy):
+        // caps cleanly with eof=false, truncated=true, and total serialized JSON < MAX_SAFE_RELAY_WIRE_BYTES.
+        let big = ws.join("big.txt");
+        let big_data = vec![b'x'; 5 * 1024 * 1024];
+        std::fs::write(&big, &big_data).unwrap();
+        let r_big = exec
+            .dispatch("fs_read", &json!({"path": big.to_string_lossy()}), None)
+            .await;
+        assert_eq!(r_big["ok"], true);
+        assert_eq!(r_big["result"]["eof"], false);
+        assert_eq!(r_big["result"]["truncated"], true);
+        assert_eq!(r_big["result"]["bytes_read"], FS_READ_MAX_WIRE_RAW_BYTES);
+        assert!(r_big["result"]["text"].is_null());
+        let wire_json_len = serde_json::to_vec(&r_big).unwrap().len();
+        assert!(
+            wire_json_len < MAX_SAFE_RELAY_WIRE_BYTES,
+            "fs_read JSON {wire_json_len} exceeded safe wire limit {MAX_SAFE_RELAY_WIRE_BYTES}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[tokio::test]
+    async fn exec_bounds_heavy_ansi_control_char_json_expansion_preserving_exit_code() {
+        use crate::protocol::MAX_SAFE_RELAY_WIRE_BYTES;
+
+        // 1. Exactness check: json_encoded_str_len matches serde_json::to_vec across all ASCII
+        // control/printable characters plus multi-byte UTF-8 characters.
+        let mut all_chars = String::new();
+        for b in 0u8..=127u8 {
+            all_chars.push(b as char);
+        }
+        all_chars.push_str("你好世界🚀\u{FFFD}é");
+        assert_eq!(
+            json_encoded_str_len(&all_chars),
+            serde_json::to_vec(&all_chars).unwrap().len()
+        );
+
+        // 2. Unit check on fair-share JSON truncation with UTF-8 multi-byte & 6x control chars.
+        let heavy_ansi = "\x1b[31m中\x00".repeat(1000);
+        let small_err = "stderr-note";
+        let (o, e, trunc) = bound_exec_json_output(&heavy_ansi, small_err, 500);
+        assert!(trunc);
+        assert_eq!(e, small_err);
+        assert!(
+            serde_json::to_vec(o).unwrap().len() + serde_json::to_vec(e).unwrap().len() <= 500
+        );
+        assert!(o.is_char_boundary(o.len()));
+
+        let (o2, e2, trunc2) = bound_exec_json_output(&heavy_ansi, &heavy_ansi, 500);
+        assert!(trunc2);
+        assert!(
+            serde_json::to_vec(o2).unwrap().len() + serde_json::to_vec(e2).unwrap().len() <= 500
+        );
+
+        // 3. End-to-end exec emitting 1.2 MiB of ANSI ESC (0x1B): fits below the 2 MiB raw stream cap
+        // but expands 6x (~7.2 MiB) in JSON. Must truncate cleanly inside 6 MiB wire budget while
+        // preserving exit_code and setting truncated=true!
+        #[cfg(unix)]
+        {
+            let ws = make_test_workspace("exec_ansi_budget");
+            let policy = Arc::new(RwLock::new(
+                Policy::from_preset(
+                    SandboxLevel::Unrestricted,
+                    vec![ws.to_string_lossy().into_owned()],
+                    false,
+                )
+                .unwrap(),
+            ));
+            let exec = Executor::new(policy, None);
+            let res = exec
+                .dispatch(
+                    "exec",
+                    &json!({
+                        "cmd": "dd if=/dev/zero bs=1024 count=1200 2>/dev/null | tr '\\0' '\\033'; exit 7"
+                    }),
+                    Some(10_000),
+                )
+                .await;
+            assert_eq!(res["ok"], true, "exec should succeed cleanly: {res}");
+            assert_eq!(res["result"]["exit_code"], 7);
+            assert_eq!(res["result"]["truncated"], true);
+            let stdout_str = res["result"]["stdout"].as_str().unwrap();
+            assert!(!stdout_str.is_empty());
+            let wire_json_len = serde_json::to_vec(&res).unwrap().len();
+            assert!(
+                wire_json_len < MAX_SAFE_RELAY_WIRE_BYTES,
+                "exec JSON {wire_json_len} exceeded safe wire limit {MAX_SAFE_RELAY_WIRE_BYTES}"
+            );
+            assert!(
+                wire_json_len <= EXEC_MAX_JSON_OUTPUT_BYTES + 4096,
+                "exec JSON {wire_json_len} exceeded expected bounded budget"
+            );
+            let _ = std::fs::remove_dir_all(&ws);
+        }
     }
 }

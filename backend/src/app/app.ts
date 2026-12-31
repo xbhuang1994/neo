@@ -74,6 +74,8 @@ import * as wechatTypingMod from "./wechat_typing.ts";
 export type { Machine, Timings };
 export { defaultTimings };
 
+const DEVICE_START_WAIT_MS = 3_000;
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -439,7 +441,50 @@ export class App implements AppContext {
     this.effects.start();
     this.watchdogStart();
     this.wechatStart();
-    await this.devices.start();
+    const devicesStart = (async () => {
+      try {
+        await this.devices.start();
+      } catch (error) {
+        const msg = errorMessage(error);
+        if (!this.isClosing) {
+          this.board.set("devices", Health.waiting(`Device control plane startup pending retry: ${msg}`));
+        }
+        process.stderr.write(`[neo-agent] Device control plane startup error: ${msg}\n`);
+      }
+    })();
+    let devicesTimer: ReturnType<typeof setTimeout> | undefined;
+    let onStopAbort: (() => void) | undefined;
+    let devicesTimedOut = false;
+    await Promise.race([
+      devicesStart,
+      new Promise<void>((resolve) => {
+        if (this.isClosing || this.stopController.signal.aborted) {
+          resolve();
+          return;
+        }
+        onStopAbort = () => resolve();
+        this.stopController.signal.addEventListener("abort", onStopAbort, { once: true });
+        devicesTimer = setTimeout(() => {
+          devicesTimedOut = true;
+          resolve();
+        }, DEVICE_START_WAIT_MS);
+        devicesTimer.unref?.();
+      }),
+    ]);
+    if (devicesTimer !== undefined) {
+      clearTimeout(devicesTimer);
+    }
+    if (onStopAbort !== undefined) {
+      this.stopController.signal.removeEventListener("abort", onStopAbort);
+    }
+    if (devicesTimedOut && !this.isClosing) {
+      process.stderr.write(
+        `[neo-agent] Device control plane still connecting after ${DEVICE_START_WAIT_MS}ms; continuing startup in background\n`,
+      );
+    }
+    if (this.isClosing) {
+      return;
+    }
     this.board.set("runtime", Health.ready("Ready"));
     this.passes.pump();
   }

@@ -866,4 +866,338 @@ describe("end-to-end recovery daemon integration", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   }, 22_000);
+
+  test("client-aborted requests and transient upstream hangups do not cause degraded 503 blackout, while real target crash still marks degraded promptly", async () => {
+    const tmp = makeTempDir("neo-rec-proxy-hangup-");
+    const dataDir = path.join(tmp, "neo-data");
+    const stateDir = path.join(tmp, "rec-state");
+    const neoScript = path.join(tmp, "mock-neo-resilience.ts");
+    const slowHitFile = path.join(tmp, "SLOW_HIT");
+    const token = "resilience-e2e-secret-token-123456";
+
+    writeSettingsDb(dataDir, "gemini-resilience-model", false, 1);
+
+    fs.writeFileSync(
+      neoScript,
+      `
+import * as fs from "node:fs";
+import * as http from "node:http";
+
+let host = "127.0.0.1";
+let port = 3082;
+for (let i = 2; i < process.argv.length; i++) {
+  if (process.argv[i] === "--host" && process.argv[i + 1]) host = process.argv[++i];
+  else if (process.argv[i] === "--port" && process.argv[i + 1]) port = Number(process.argv[++i]);
+}
+
+const server = http.createServer((req, res) => {
+  const url = req.url || "/";
+  if (url === "/api/health") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ready: true, version: "0.6.0-mock", kernel: "antigravity", paused: false, activeWorkers: 0, components: {} }));
+    return;
+  }
+  if (url === "/api/slow") {
+    fs.writeFileSync(${JSON.stringify(slowHitFile)}, "hit", "utf8");
+    const timer = setTimeout(() => {
+      if (!res.writableEnded) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ slow: true }));
+      }
+    }, 2000);
+    res.once("close", () => clearTimeout(timer));
+    return;
+  }
+  if (url === "/api/hangup" || url === "/hangup-page") {
+    // Simulate a single spurious upstream socket hang up while the Neo process stays healthy
+    req.socket.destroy();
+    return;
+  }
+  if (url === "/api/crash") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ crashing: true }));
+    setTimeout(() => process.exit(1), 20);
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+  res.end("<html><body><h1>NEO_LIVE_APP_OK</h1></body></html>");
+});
+
+server.listen(port, host, () => {
+  console.log(JSON.stringify({ port, pid: process.pid, version: "0.6.0-mock" }));
+});
+process.on("SIGTERM", () => server.close(() => process.exit(0)));
+process.on("SIGINT", () => server.close(() => process.exit(0)));
+`,
+      "utf8",
+    );
+
+    const config = makeConfig([
+      "start",
+      "--mode",
+      "proxy",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "0",
+      "--internal-port",
+      "0",
+      "--token",
+      token,
+      "--data-dir",
+      dataDir,
+      "--repo-dir",
+      tmp,
+      "--state-dir",
+      stateDir,
+      "--target-bin",
+      process.execPath,
+      "--target-arg",
+      "run",
+      "--target-arg",
+      neoScript,
+      "--target-arg",
+      "--host",
+      "--target-arg",
+      "{host}",
+      "--target-arg",
+      "--port",
+      "--target-arg",
+      "{port}",
+      "--probe-interval",
+      "2",
+      "--probe-timeout",
+      "1",
+      "--unhealthy-after",
+      "60",
+      "--min-failed-probes",
+      "5",
+      "--fast-restart-delay",
+      "60",
+      "--stable-probes",
+      "2",
+    ]);
+
+    const supervisor = new RecoverySupervisor(config);
+    const started = await supervisor.start();
+    expect(started.ok).toBe(true);
+    const entryPort = (started as { ok: true; entryPort: number }).entryPort;
+    const baseUrl = `http://127.0.0.1:${entryPort}`;
+
+    try {
+      await waitFor(() => supervisor.store.getPhase() === "healthy", 10_000, 80);
+
+      // 1. Client-aborted request to /api/slow must NOT flip supervisor to degraded
+      const slowReq = http.request({
+        host: "127.0.0.1",
+        port: entryPort,
+        path: "/api/slow",
+        method: "GET",
+      });
+      slowReq.on("error", () => {});
+      slowReq.end();
+      await waitFor(() => fs.existsSync(slowHitFile), 3_000, 20);
+      slowReq.destroy();
+      await Bun.sleep(100);
+
+      expect(supervisor.store.getPhase()).toBe("healthy");
+      const afterAbort = await fetch(`${baseUrl}/`);
+      expect(afterAbort.status).toBe(200);
+      expect(await afterAbort.text()).toContain("NEO_LIVE_APP_OK");
+
+      // 2. Single spurious upstream socket hang up must return 502 (not Recovery Console HTML / 503 degraded),
+      // trigger immediate /api/health probe, and keep proxy healthy
+      const hangupRes = await fetch(`${baseUrl}/api/hangup`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(hangupRes.status).toBe(502);
+      const hangupJson = (await hangupRes.json()) as { phase: string; transient: boolean };
+      expect(hangupJson.phase).toBe("healthy");
+      expect(hangupJson.transient).toBe(true);
+
+      const pageHangupRes = await fetch(`${baseUrl}/hangup-page`);
+      expect(pageHangupRes.status).toBe(502);
+      const pageHangupText = await pageHangupRes.text();
+      expect(pageHangupText).not.toContain("Neo 独立守护与自动恢复");
+      await Bun.sleep(120);
+
+      expect(supervisor.store.getPhase()).toBe("healthy");
+      const degradedEventsBeforeCrash = supervisor.store
+        .snapshot()
+        .events.filter((e) => e.kind === "phase" && e.meta?.phase === "degraded");
+      expect(degradedEventsBeforeCrash.length).toBe(0);
+
+      // Immediate follow-up request succeeds without any 5-10s blackout
+      const afterHangup = await fetch(`${baseUrl}/`);
+      expect(afterHangup.status).toBe(200);
+      expect(await afterHangup.text()).toContain("NEO_LIVE_APP_OK");
+
+      // 3. Genuine target crash + ECONNREFUSED proxy error MUST flip supervisor to degraded promptly
+      const crashRes = await fetch(`${baseUrl}/api/crash`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(crashRes.status).toBe(200);
+      await waitFor(() => !supervisor.store.snapshot().targetRunning, 5_000, 30);
+
+      const failedReq = await fetch(`${baseUrl}/api/ping`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(failedReq.status).toBe(503);
+      expect(supervisor.store.getPhase()).toBe("degraded");
+
+      const degradedPage = await fetch(`${baseUrl}/`);
+      expect(degradedPage.status).toBe(200);
+      expect(await degradedPage.text()).toContain("Neo 独立守护与自动恢复");
+    } finally {
+      await supervisor.stop();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("serializes tick() and handleProxyError probes so stale pre-crash tick results never overwrite degraded state or double-increment failures", async () => {
+    for (const staleOutcome of ["ok", "fail"] as const) {
+      const tmp = makeTempDir(`neo-rec-probe-race-${staleOutcome}-`);
+      const dataDir = path.join(tmp, "neo-data");
+      const stateDir = path.join(tmp, "rec-state");
+      const neoScript = path.join(tmp, "mock-neo-race.ts");
+      const armFile = path.join(tmp, "ARM_RACE");
+      const closedMarker = path.join(tmp, "CLOSED_WITH_INFLIGHT_HEALTH");
+      const finishedMarker = path.join(tmp, "STALE_HEALTH_SENT");
+      const token = "probe-race-secret-token-123456";
+
+      writeSettingsDb(dataDir, "gemini-race-model", false, 1);
+
+      fs.writeFileSync(
+        neoScript,
+        `
+import * as fs from "node:fs";
+import * as http from "node:http";
+
+let host = "127.0.0.1";
+let port = 3082;
+for (let i = 2; i < process.argv.length; i++) {
+  if (process.argv[i] === "--host" && process.argv[i + 1]) host = process.argv[++i];
+  else if (process.argv[i] === "--port" && process.argv[i + 1]) port = Number(process.argv[++i]);
+}
+
+let raceTriggered = false;
+const server = http.createServer((req, res) => {
+  const url = req.url || "/";
+  if (url === "/api/health") {
+    if (!raceTriggered && fs.existsSync(${JSON.stringify(armFile)})) {
+      raceTriggered = true;
+      // Stop accepting new TCP connections immediately (so proxy gets ECONNREFUSED!)
+      // while holding this already-accepted /api/health probe open for 260ms.
+      server.close();
+      fs.writeFileSync(${JSON.stringify(closedMarker)}, "closed", "utf8");
+      setTimeout(() => {
+        if (${JSON.stringify(staleOutcome)} === "ok") {
+          res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+          res.end(JSON.stringify({ ready: true, version: "0.6.0-mock", kernel: "antigravity" }), () => {
+            fs.writeFileSync(${JSON.stringify(finishedMarker)}, "sent", "utf8");
+          });
+        } else {
+          req.socket.destroy();
+          fs.writeFileSync(${JSON.stringify(finishedMarker)}, "sent", "utf8");
+        }
+      }, 220);
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+    res.end(JSON.stringify({ ready: true, version: "0.6.0-mock", kernel: "antigravity" }));
+    return;
+  }
+  res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+  res.end(JSON.stringify({ ok: true }));
+});
+
+server.listen(port, host, () => {
+  console.log(JSON.stringify({ port, pid: process.pid, version: "0.6.0-mock" }));
+});
+process.on("SIGTERM", () => process.exit(0));
+process.on("SIGINT", () => process.exit(0));
+`,
+        "utf8",
+      );
+
+      const config = makeConfig([
+        "start",
+        "--mode",
+        "proxy",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--internal-port",
+        "0",
+        "--token",
+        token,
+        "--data-dir",
+        dataDir,
+        "--repo-dir",
+        tmp,
+        "--state-dir",
+        stateDir,
+        "--target-bin",
+        process.execPath,
+        "--target-arg",
+        "run",
+        "--target-arg",
+        neoScript,
+        "--target-arg",
+        "--host",
+        "--target-arg",
+        "{host}",
+        "--target-arg",
+        "--port",
+        "--target-arg",
+        "{port}",
+        "--probe-interval",
+        "1.0",
+        "--probe-timeout",
+        "2",
+        "--unhealthy-after",
+        "60",
+        "--min-failed-probes",
+        "10",
+        "--fast-restart-delay",
+        "60",
+        "--stable-probes",
+        "1",
+      ]);
+
+      const supervisor = new RecoverySupervisor(config);
+      const started = await supervisor.start();
+      expect(started.ok).toBe(true);
+      const entryPort = (started as { ok: true; entryPort: number }).entryPort;
+      const baseUrl = `http://127.0.0.1:${entryPort}`;
+
+      try {
+        await waitFor(() => supervisor.store.getPhase() === "healthy", 10_000, 60);
+
+        // Arm the race: the next tick() /api/health probe will close the listening socket and pause 260ms
+        fs.writeFileSync(armFile, "go", "utf8");
+        await waitFor(() => fs.existsSync(closedMarker), 5_000, 20);
+
+        // While tick()'s pre-crash /api/health probe is still in-flight, hit the proxy -> ECONNREFUSED -> degraded!
+        const errRes = await fetch(`${baseUrl}/api/ping`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        expect(errRes.status).toBe(503);
+        expect(supervisor.store.getPhase()).toBe("degraded");
+        expect(supervisor.store.getConsecutiveFailures()).toBe(1);
+
+        // Wait for the stale pre-crash tick() probe to finish and settle
+        await waitFor(() => fs.existsSync(finishedMarker), 3_000, 20);
+        await Bun.sleep(100);
+
+        // Stale tick() result must have been discarded: still degraded, consecutiveFailures NOT reset to 0 and NOT double-incremented to 2!
+        expect(supervisor.store.getPhase()).toBe("degraded");
+        expect(supervisor.store.getConsecutiveFailures()).toBe(1);
+      } finally {
+        await supervisor.stop();
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+  }, 20_000);
 });

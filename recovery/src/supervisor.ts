@@ -38,6 +38,10 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
+export function isHardUnreachableProxyError(reason: string): boolean {
+  return /\b(ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EADDRNOTAVAIL)\b|Unable to connect/i.test(reason);
+}
+
 function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -132,7 +136,9 @@ export class RecoverySupervisor {
   private entryPort: number;
   private targetPort: number;
   private probeTimer: ReturnType<typeof setInterval> | null = null;
-  private tickRunning = false;
+  private probeInFlight: "tick" | "proxy" | null = null;
+  private probeEpoch = 0;
+  private pendingProxyCheckReason: string | null = null;
   private recoveryInFlight: Promise<void> | null = null;
   private activeWorkerAbort: AbortController | null = null;
   private lastLaunchAtMs = 0;
@@ -225,6 +231,8 @@ export class RecoverySupervisor {
   async stop(): Promise<void> {
     if (this.stopping) return;
     this.stopping = true;
+    this.probeEpoch += 1;
+    this.pendingProxyCheckReason = null;
     this.store.setPhase("stopping", "守护进程收到停止信号，正在清理…");
 
     if (this.probeTimer !== null) {
@@ -256,16 +264,80 @@ export class RecoverySupervisor {
       store: this.store,
       hooks: {
         onAction: (action) => this.handleManualAction(action),
-        onProxyError: (reason) => {
-          if (this.stopping) return;
-          if (this.store.getPhase() === "healthy") {
-            this.healthySinceMs = null;
-            this.store.markUnavailableNow(reason);
-            this.store.setPhase("degraded", `入口转发检测到 Neo 不可达：${reason}`);
-          }
-        },
+        onProxyError: (reason) => this.handleProxyError(reason),
       },
     });
+  }
+
+  private handleProxyError(reason: string): void {
+    if (this.stopping || this.recoveryInFlight) return;
+    if (this.store.getPhase() !== "healthy") return;
+
+    const targetAlive = Boolean(this.targetProc?.isRunning);
+    if (!targetAlive || isHardUnreachableProxyError(reason)) {
+      this.probeEpoch += 1;
+      this.pendingProxyCheckReason = null;
+      this.healthySinceMs = null;
+      this.store.markUnavailableNow(reason);
+      this.store.setPhase("degraded", `入口转发检测到 Neo 不可达：${reason}`);
+      return;
+    }
+
+    // Target child process is still alive and the error appears transient (e.g. socket hang up / timeout).
+    // Immediately probe /api/health (serialized against tick()) to confirm whether Neo is genuinely down
+    // before entering a degraded blackout.
+    if (this.probeInFlight === "proxy") return;
+    if (this.probeInFlight === "tick") {
+      this.pendingProxyCheckReason = reason;
+      return;
+    }
+    this.startProxyHealthCheck(reason);
+  }
+
+  private startProxyHealthCheck(reason: string): void {
+    if (this.stopping || this.recoveryInFlight || this.probeInFlight !== null) return;
+    if (this.store.getPhase() !== "healthy") return;
+
+    const myEpoch = this.probeEpoch;
+    this.probeInFlight = "proxy";
+    void (async () => {
+      try {
+        const probe = await this.probeTargetOnce();
+        if (
+          this.stopping ||
+          this.recoveryInFlight ||
+          myEpoch !== this.probeEpoch ||
+          this.store.getPhase() !== "healthy"
+        ) {
+          return;
+        }
+        if (probe.ok) {
+          logStderr(`Transient proxy error confirmed healthy via immediate /api/health (${probe.latencyMs}ms): ${reason}`);
+          return;
+        }
+        this.healthySinceMs = null;
+        this.store.recordProbe(probe);
+        this.store.setPhase(
+          "degraded",
+          `入口转发检测到 Neo 不可达（即时健康探测失败：${probe.reason}）：${reason}`,
+        );
+      } catch (err) {
+        if (
+          this.stopping ||
+          this.recoveryInFlight ||
+          myEpoch !== this.probeEpoch ||
+          this.store.getPhase() !== "healthy"
+        ) {
+          return;
+        }
+        const detail = err instanceof Error ? err.message : String(err);
+        this.healthySinceMs = null;
+        this.store.markUnavailableNow(`${reason}; immediate health probe error: ${detail}`);
+        this.store.setPhase("degraded", `入口转发检测到 Neo 不可达：${reason}`);
+      } finally {
+        this.probeInFlight = null;
+      }
+    })();
   }
 
   private handleManualAction(action: "recover" | "restart" | "cancel"): void {
@@ -295,6 +367,8 @@ export class RecoverySupervisor {
 
   private async manualRestartOnly(): Promise<void> {
     if (this.recoveryInFlight || this.stopping) return;
+    this.probeEpoch += 1;
+    this.pendingProxyCheckReason = null;
     const job = (async () => {
       this.store.setCooldown(null, false);
       this.store.setPhase("restarting", "收到手动重启指令，正在重新启动 Neo 并验证健康…");
@@ -436,8 +510,9 @@ export class RecoverySupervisor {
   }
 
   private async tick(): Promise<void> {
-    if (this.stopping || this.tickRunning || this.recoveryInFlight) return;
-    this.tickRunning = true;
+    if (this.stopping || this.probeInFlight !== null || this.recoveryInFlight) return;
+    const myEpoch = this.probeEpoch;
+    this.probeInFlight = "tick";
     try {
       const phase = this.store.getPhase();
       if (phase === "recovering" || phase === "restarting" || phase === "stopping") {
@@ -464,13 +539,17 @@ export class RecoverySupervisor {
       }
 
       const probe = await this.probeTargetOnce();
-      if (this.stopping || this.recoveryInFlight) return;
+      if (this.stopping || this.recoveryInFlight || myEpoch !== this.probeEpoch) return;
+      const currentPhase = this.store.getPhase();
+      if (currentPhase === "recovering" || currentPhase === "restarting" || currentPhase === "stopping") {
+        return;
+      }
       this.store.recordProbe(probe);
 
       if (probe.ok) {
         this.suppressedNoticeSent = false;
-        if (phase !== "healthy") {
-          const needed = phase === "starting" ? 1 : this.config.stableProbes;
+        if (currentPhase !== "healthy") {
+          const needed = currentPhase === "starting" ? 1 : this.config.stableProbes;
           if (this.store.getConsecutiveSuccesses() >= needed) {
             this.healthySinceMs = Date.now();
             this.store.setPhase("healthy", `Neo 服务已就绪并正常运行 (${probe.latencyMs}ms)`);
@@ -488,9 +567,9 @@ export class RecoverySupervisor {
 
       // Probe failed
       this.healthySinceMs = null;
-      if (phase === "healthy") {
+      if (currentPhase === "healthy") {
         this.store.setPhase("degraded", `嗅探到 Neo 服务不可用：${probe.reason}`);
-      } else if (phase === "starting" && !this.targetProc?.isRunning) {
+      } else if (currentPhase === "starting" && !this.targetProc?.isRunning) {
         this.store.setPhase("degraded", `Neo 启动异常：${probe.reason}`);
       }
 
@@ -525,7 +604,17 @@ export class RecoverySupervisor {
         await this.launchTarget();
       }
     } finally {
-      this.tickRunning = false;
+      this.probeInFlight = null;
+      const pendingReason = this.pendingProxyCheckReason;
+      this.pendingProxyCheckReason = null;
+      if (
+        pendingReason !== null &&
+        !this.stopping &&
+        !this.recoveryInFlight &&
+        this.store.getPhase() === "healthy"
+      ) {
+        this.startProxyHealthCheck(pendingReason);
+      }
     }
   }
 
@@ -579,6 +668,8 @@ export class RecoverySupervisor {
 
   private async enterRecovery(triggerReason: string): Promise<void> {
     if (this.recoveryInFlight || this.stopping) return;
+    this.probeEpoch += 1;
+    this.pendingProxyCheckReason = null;
 
     const job = (async () => {
       this.store.setPhase("recovering", `进入自动恢复模式：${triggerReason}`);

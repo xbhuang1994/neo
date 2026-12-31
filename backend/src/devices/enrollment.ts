@@ -39,6 +39,7 @@ const MIN_MAX_USES = 1;
 const MAX_MAX_USES = 50;
 const DIRECT_CLAIM_RATE_LIMIT = 20;
 const DIRECT_CLAIM_WINDOW_MS = 60_000;
+const RELAY_ENROLL_TIMEOUT_MS = 5_000;
 const RELAY_SYNC_TIMEOUT_MS = 3_000;
 const PERMANENT_TOKEN_TTL_SEC = 365 * 86_400;
 
@@ -984,6 +985,7 @@ export class EnrollmentManager {
           ttl_sec: ttlSec,
           max_uses: maxUses,
         }),
+        signal: AbortSignal.timeout(RELAY_ENROLL_TIMEOUT_MS),
       });
       if (!res.ok) {
         const detail = await res.text().catch(() => "");

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -26,6 +27,34 @@ import (
 	"neo-relay/internal/stun"
 	"neo-relay/internal/ws"
 )
+
+func waitRelayOnline(t *testing.T, h *hub.Hub, clusterID string, nodeIDs ...string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		peers := h.ListPeers(clusterID)
+		online := make(map[string]bool, len(peers))
+		for _, p := range peers {
+			if p.RelayOnline {
+				online[p.NodeID] = true
+			}
+		}
+		allReady := true
+		for _, id := range nodeIDs {
+			if !online[id] {
+				allReady = false
+				break
+			}
+		}
+		if allReady {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for relay peers %v in cluster %s (online=%v)", nodeIDs, clusterID, online)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
 
 func TestAuthBootstrapPeersAndStats(t *testing.T) {
 	secret := []byte("unit-test-secret-32-bytes-minimum!!")
@@ -184,6 +213,7 @@ func TestP2PSignalingAndBinaryRelay(t *testing.T) {
 		t.Fatalf("dial relay sbc: %v", err)
 	}
 	defer relS.Close()
+	waitRelayOnline(t, h, "home-lab", "master-neo", "sbc-raspi5")
 
 	// Spoofed src_id must be rejected
 	if err := relM.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{
@@ -314,6 +344,8 @@ func TestMultiMasterClusterIsolation(t *testing.T) {
 	defer relB1.Close()
 	relB2, _, _ := ws.Dial(wsBase+"/v1/relay", hB2, nil, 5*time.Second)
 	defer relB2.Close()
+	waitRelayOnline(t, h, "cluster-alpha", "master-neo", "sbc-raspi5")
+	waitRelayOnline(t, h, "cluster-beta", "sbc-raspi5", "corp-erp-win")
 
 	// 1. /v1/peers isolation: cluster-alpha sees 2 peers, never corp-erp-win; admin sees 4
 	checkPeers := func(tok string, wantCount int, forbidSubstr string) {
@@ -464,10 +496,10 @@ func TestPenaltyThrottleAndReconnectPersistence(t *testing.T) {
 	}
 
 	h := hub.NewWithConfig(hub.Limits{
-		NodeRateBPS:           5 << 20,   // 5 MiB/s
-		NodeBurstBytes:        2 << 20,   // 2 MiB
-		ClusterRateBPS:        20 << 20,  // 20 MiB/s
-		ClusterBurstBytes:     4 << 20,   // 4 MiB
+		NodeRateBPS:           5 << 20,  // 5 MiB/s
+		NodeBurstBytes:        2 << 20,  // 2 MiB
+		ClusterRateBPS:        20 << 20, // 20 MiB/s
+		ClusterBurstBytes:     4 << 20,  // 4 MiB
 		MaxPeersPerCluster:    64,
 		PenaltyWindow:         60 * time.Second,
 		PenaltyThresholdBytes: 1000,      // small threshold for fast deterministic test
@@ -507,6 +539,7 @@ func TestPenaltyThrottleAndReconnectPersistence(t *testing.T) {
 		t.Fatalf("dial clean: %v", err)
 	}
 	defer relC.Close()
+	waitRelayOnline(t, h, "c1", "master-neo", "heavy-node", "clean-node")
 
 	// 1. Send 2 frames totaling > 1000 bytes within 1 min -> triggers 1h 128 KiB/s penalty
 	bigPayload := bytes.Repeat([]byte("A"), 600)
@@ -1043,6 +1076,7 @@ func TestKeyRingHotReloadPreservesWebSockets(t *testing.T) {
 		t.Fatalf("dial relA2: %v", err)
 	}
 	defer relA2.Close()
+	waitRelayOnline(t, h, "cluster-alpha", "master-a", "agent-a")
 
 	// Before reload: cluster-gamma token signed with independent secret is rejected (401)
 	reqBefore, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/whoami", nil)
@@ -1181,4 +1215,1223 @@ func TestBootstrapAndPeersObservedIP(t *testing.T) {
 	if !found {
 		t.Fatalf("os-shenzhen-1 not found in /v1/peers: %+v", peersBody.Peers)
 	}
+}
+
+func TestOldConnReplacementReturns4001WithoutBlockingNewConn(t *testing.T) {
+	secret := []byte("unit-test-secret-32-bytes-minimum!!")
+	h := hub.NewWithConfig(hub.Limits{
+		NodeRateBPS:           100 << 20,
+		NodeBurstBytes:        100 << 20,
+		ClusterRateBPS:        100 << 20,
+		ClusterBurstBytes:     100 << 20,
+		PenaltyThresholdBytes: 500 << 20,
+		SendQueueSize:         2048,
+	})
+	srv := server.New(server.Config{
+		KeyRing: auth.KeyRing{RootSecret: secret},
+	}, h)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	tokMaster, _ := auth.MintToken(secret, "c-rep", "master-1", "master", time.Hour, time.Now())
+	tokAgent, _ := auth.MintToken(secret, "c-rep", "agent-1", "os", time.Hour, time.Now())
+	hdrMaster := http.Header{"Authorization": []string{"Bearer " + tokMaster}}
+	hdrAgent := http.Header{"Authorization": []string{"Bearer " + tokAgent}}
+
+	sigMaster, _, err := ws.Dial(wsBase+"/v1/signal", hdrMaster, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial sigMaster: %v", err)
+	}
+	defer sigMaster.Close()
+	_, _, _ = sigMaster.ReadMessage() // registered
+
+	relMaster, _, err := ws.Dial(wsBase+"/v1/relay", hdrMaster, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relMaster: %v", err)
+	}
+	defer relMaster.Close()
+
+	// 1. Clean signal & relay replacement sends Close Code 4001 to oldConn and does NOT broadcast peer_offline.
+	sigOld, _, err := ws.Dial(wsBase+"/v1/signal", hdrAgent, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial sigOld: %v", err)
+	}
+	defer sigOld.Close()
+	_, _, _ = sigOld.ReadMessage() // registered
+
+	relOld, _, err := ws.Dial(wsBase+"/v1/relay", hdrAgent, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relOld: %v", err)
+	}
+	defer relOld.Close()
+
+	sigNew, _, err := ws.Dial(wsBase+"/v1/signal", hdrAgent, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial sigNew: %v", err)
+	}
+	defer sigNew.Close()
+	_ = sigNew.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := sigNew.ReadMessage(); err != nil {
+		t.Fatalf("sigNew registered read err: %v", err)
+	}
+
+	relNew, _, err := ws.Dial(wsBase+"/v1/relay", hdrAgent, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relNew: %v", err)
+	}
+	defer relNew.Close()
+
+	assertClose4001 := func(name string, c *ws.Conn) {
+		t.Helper()
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, _, err := c.ReadMessage()
+		if !errors.Is(err, ws.ErrClosed) {
+			t.Fatalf("%s expected ws.ErrClosed, got %v", name, err)
+		}
+		var ce *ws.CloseError
+		if !errors.As(err, &ce) || ce.Code != 4001 {
+			t.Fatalf("%s expected close code 4001, got %v", name, err)
+		}
+	}
+	assertClose4001("sigOld", sigOld)
+	assertClose4001("relOld", relOld)
+
+	// Confirm NO spurious peer_offline was sent to master-1 on replacement.
+	_ = sigMaster.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, unexpected, err := sigMaster.ReadMessage(); err == nil {
+		t.Fatalf("unexpected signal message to master on relay replacement: %s", string(unexpected))
+	}
+	_ = sigMaster.SetReadDeadline(time.Time{})
+
+	// 2. Stalled oldConn (client stops reading, TCP send buffer saturated) must NOT freeze newConn!
+	tokStalled, _ := auth.MintToken(secret, "c-rep", "agent-stalled", "os", time.Hour, time.Now())
+	hdrStalled := http.Header{"Authorization": []string{"Bearer " + tokStalled}}
+	relStalled, _, err := ws.Dial(wsBase+"/v1/relay", hdrStalled, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relStalled: %v", err)
+	}
+	defer relStalled.Close()
+
+	// Saturate relStalled's TCP kernel send buffer by sending 64 KiB chunks while relStalled never reads.
+	chunk := bytes.Repeat([]byte("S"), 64<<10)
+	for i := 0; i < 120; i++ {
+		if err := relMaster.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{
+			Flags:   hub.FlagData,
+			SrcID:   "master-1",
+			DstID:   "agent-stalled",
+			Payload: chunk,
+		})); err != nil {
+			t.Fatalf("saturate write %d: %v", i, err)
+		}
+	}
+	// Give server writer goroutine a moment to fill TCP buffer and block in rwc.Write.
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	relFresh, _, err := ws.Dial(wsBase+"/v1/relay", hdrStalled, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relFresh: %v", err)
+	}
+	defer relFresh.Close()
+
+	if err := relMaster.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{
+		Flags:   hub.FlagData,
+		SrcID:   "master-1",
+		DstID:   "agent-stalled",
+		Payload: []byte("hello-fresh"),
+	})); err != nil {
+		t.Fatalf("write hello-fresh: %v", err)
+	}
+	_ = relFresh.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, gotRaw, err := relFresh.ReadMessage()
+	if err != nil {
+		t.Fatalf("relFresh read err: %v", err)
+	}
+	gotFrame, err := hub.DecodeRelayFrame(gotRaw)
+	if err != nil || string(gotFrame.Payload) != "hello-fresh" {
+		t.Fatalf("unexpected relFresh frame: %+v err=%v", gotFrame, err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("newConn was delayed by stalled oldConn: elapsed=%v", elapsed)
+	}
+}
+
+func TestSlowReceiverEvictionDoesNotBlockSenderOrOtherPeers(t *testing.T) {
+	secret := []byte("unit-test-secret-32-bytes-minimum!!")
+	h := hub.NewWithConfig(hub.Limits{
+		NodeRateBPS:           200 << 20,
+		NodeBurstBytes:        200 << 20,
+		ClusterRateBPS:        200 << 20,
+		ClusterBurstBytes:     200 << 20,
+		PenaltyThresholdBytes: 500 << 20,
+		SendQueueSize:         16,
+	})
+	srv := server.New(server.Config{
+		KeyRing: auth.KeyRing{RootSecret: secret},
+	}, h)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	tokMaster, _ := auth.MintToken(secret, "c-slow", "master-neo", "master", time.Hour, time.Now())
+	tokSlow, _ := auth.MintToken(secret, "c-slow", "slow-agent", "os", time.Hour, time.Now())
+	tokFast, _ := auth.MintToken(secret, "c-slow", "fast-agent", "os", time.Hour, time.Now())
+
+	hdrMaster := http.Header{"Authorization": []string{"Bearer " + tokMaster}}
+	hdrSlow := http.Header{"Authorization": []string{"Bearer " + tokSlow}}
+	hdrFast := http.Header{"Authorization": []string{"Bearer " + tokFast}}
+
+	sigMaster, _, err := ws.Dial(wsBase+"/v1/signal", hdrMaster, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial sigMaster: %v", err)
+	}
+	defer sigMaster.Close()
+	_, _, _ = sigMaster.ReadMessage() // registered
+
+	relMaster, _, err := ws.Dial(wsBase+"/v1/relay", hdrMaster, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relMaster: %v", err)
+	}
+	defer relMaster.Close()
+
+	relSlow, _, err := ws.Dial(wsBase+"/v1/relay", hdrSlow, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relSlow: %v", err)
+	}
+	defer relSlow.Close()
+
+	relFast, _, err := ws.Dial(wsBase+"/v1/relay", hdrFast, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relFast: %v", err)
+	}
+	defer relFast.Close()
+	waitRelayOnline(t, h, "c-slow", "master-neo", "slow-agent", "fast-agent")
+
+	// Continuously read from relMaster looking for FlagErrOffline for slow-agent.
+	offlineCh := make(chan hub.RelayFrame, 1)
+	go func() {
+		for {
+			_, raw, err := relMaster.ReadMessage()
+			if err != nil {
+				return
+			}
+			f, err := hub.DecodeRelayFrame(raw)
+			if err == nil && f.Flags == hub.FlagErrOffline {
+				select {
+				case offlineCh <- f:
+				default:
+				}
+				return
+			}
+		}
+	}()
+
+	// Blast 64 KiB frames to slow-agent (which never reads) until slow-agent's TCP buffer + 16-slot queue overflows.
+	chunk := bytes.Repeat([]byte("Z"), 64<<10)
+	evicted := false
+	for i := 0; i < 400 && !evicted; i++ {
+		if err := relMaster.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{
+			Flags:   hub.FlagData,
+			SrcID:   "master-neo",
+			DstID:   "slow-agent",
+			Payload: chunk,
+		})); err != nil {
+			t.Fatalf("master write %d: %v", i, err)
+		}
+		select {
+		case f := <-offlineCh:
+			if string(f.Payload) != "slow-agent" {
+				t.Fatalf("expected FlagErrOffline payload 'slow-agent', got %q", string(f.Payload))
+			}
+			evicted = true
+		default:
+		}
+	}
+	if !evicted {
+		select {
+		case f := <-offlineCh:
+			if string(f.Payload) != "slow-agent" {
+				t.Fatalf("expected FlagErrOffline payload 'slow-agent', got %q", string(f.Payload))
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("slow-agent was not evicted with FlagErrOffline")
+		}
+	}
+
+	// Sender and healthy fast-agent must remain completely unblocked!
+	sendStart := time.Now()
+	if err := relMaster.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{
+		Flags:   hub.FlagData,
+		SrcID:   "master-neo",
+		DstID:   "fast-agent",
+		Payload: []byte("fast-still-healthy"),
+	})); err != nil {
+		t.Fatalf("write to fast-agent: %v", err)
+	}
+	_ = relFast.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, fastRaw, err := relFast.ReadMessage()
+	if err != nil {
+		t.Fatalf("fast-agent read err: %v", err)
+	}
+	fastFrame, err := hub.DecodeRelayFrame(fastRaw)
+	if err != nil || string(fastFrame.Payload) != "fast-still-healthy" {
+		t.Fatalf("unexpected fast-agent frame: %+v err=%v", fastFrame, err)
+	}
+	if elapsed := time.Since(sendStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("healthy peer delivery was delayed: %v", elapsed)
+	}
+
+	// Master signal must receive peer_offline notification for evicted slow-agent.
+	_ = sigMaster.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, sigRaw, err := sigMaster.ReadMessage()
+	if err != nil {
+		t.Fatalf("read peer_offline after slow eviction: %v", err)
+	}
+	var sigMsg hub.SignalMsg
+	if err := json.Unmarshal(sigRaw, &sigMsg); err != nil || sigMsg.Type != "peer_offline" || sigMsg.NodeID != "slow-agent" {
+		t.Fatalf("expected peer_offline for slow-agent, got: %s", string(sigRaw))
+	}
+}
+
+func TestRelayFlagPongNoErrOfflineAndUpdatesLastSeen(t *testing.T) {
+	secret := []byte("unit-test-secret-32-bytes-minimum!!")
+	var clockMu sync.Mutex
+	fakeNow := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	h := hub.New(10<<20, 2<<20)
+	h.SetClock(getNow)
+	srv := server.New(server.Config{
+		KeyRing: auth.KeyRing{RootSecret: secret},
+	}, h)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	tokA, _ := auth.MintToken(secret, "c-pong", "agent-a", "os", time.Hour, time.Now())
+	tokB, _ := auth.MintToken(secret, "c-pong", "agent-b", "os", time.Hour, time.Now())
+	hdrA := http.Header{"Authorization": []string{"Bearer " + tokA}}
+	hdrB := http.Header{"Authorization": []string{"Bearer " + tokB}}
+
+	relA, _, err := ws.Dial(wsBase+"/v1/relay", hdrA, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relA: %v", err)
+	}
+	defer relA.Close()
+	relB, _, err := ws.Dial(wsBase+"/v1/relay", hdrB, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relB: %v", err)
+	}
+	defer relB.Close()
+	waitRelayOnline(t, h, "c-pong", "agent-a", "agent-b")
+
+	getLastSeen := func(nodeID string) int64 {
+		t.Helper()
+		for _, p := range h.ListPeers("c-pong") {
+			if p.NodeID == nodeID {
+				return p.LastSeen
+			}
+		}
+		t.Fatalf("peer %s not found", nodeID)
+		return 0
+	}
+
+	t0 := getNow().UnixMilli()
+	if got := getLastSeen("agent-a"); got != t0 {
+		t.Fatalf("initial lastSeen=%d, want %d", got, t0)
+	}
+
+	// Send FlagPong -> must NOT bounce FlagErrOffline and MUST update LastSeen.
+	advance(10 * time.Second)
+	t1 := getNow().UnixMilli()
+	if err := relA.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{
+		Flags: hub.FlagPong,
+		SrcID: "agent-a",
+		DstID: "neo-relay",
+	})); err != nil {
+		t.Fatalf("write FlagPong: %v", err)
+	}
+
+	// Immediately follow with FlagPing -> first frame back MUST be FlagPong (NOT FlagErrOffline!).
+	if err := relA.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{
+		Flags: hub.FlagPing,
+		SrcID: "agent-a",
+		DstID: "neo-relay",
+	})); err != nil {
+		t.Fatalf("write FlagPing: %v", err)
+	}
+	_ = relA.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, respRaw, err := relA.ReadMessage()
+	if err != nil {
+		t.Fatalf("read FlagPong resp: %v", err)
+	}
+	respFrame, err := hub.DecodeRelayFrame(respRaw)
+	if err != nil || respFrame.Flags != hub.FlagPong {
+		t.Fatalf("expected FlagPong (no FlagErrOffline from client FlagPong), got %+v err=%v", respFrame, err)
+	}
+	if got := getLastSeen("agent-a"); got != t1 {
+		t.Fatalf("lastSeen after FlagPong/FlagPing = %d, want %d", got, t1)
+	}
+
+	// FlagData also updates LastSeen.
+	advance(15 * time.Second)
+	t2 := getNow().UnixMilli()
+	if err := relA.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{
+		Flags:   hub.FlagData,
+		SrcID:   "agent-a",
+		DstID:   "agent-b",
+		Payload: []byte("ping-data"),
+	})); err != nil {
+		t.Fatalf("write FlagData: %v", err)
+	}
+	_ = relB.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := relB.ReadMessage(); err != nil {
+		t.Fatalf("relB read: %v", err)
+	}
+	if got := getLastSeen("agent-a"); got != t2 {
+		t.Fatalf("lastSeen after FlagData = %d, want %d", got, t2)
+	}
+}
+
+func TestPeerOfflineBroadcastOnRelayDropOnly(t *testing.T) {
+	secret := []byte("unit-test-secret-32-bytes-minimum!!")
+	h := hub.New(10<<20, 2<<20)
+	srv := server.New(server.Config{
+		KeyRing: auth.KeyRing{RootSecret: secret},
+	}, h)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	tokMasterA, _ := auth.MintToken(secret, "cluster-a", "master-a", "master", time.Hour, time.Now())
+	tokAgentA, _ := auth.MintToken(secret, "cluster-a", "agent-a", "os", time.Hour, time.Now())
+	tokMasterB, _ := auth.MintToken(secret, "cluster-b", "master-b", "master", time.Hour, time.Now())
+
+	sigMasterA, _, err := ws.Dial(wsBase+"/v1/signal", http.Header{"Authorization": []string{"Bearer " + tokMasterA}}, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial sigMasterA: %v", err)
+	}
+	defer sigMasterA.Close()
+	_, _, _ = sigMasterA.ReadMessage()
+
+	sigAgentA, _, err := ws.Dial(wsBase+"/v1/signal", http.Header{"Authorization": []string{"Bearer " + tokAgentA}}, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial sigAgentA: %v", err)
+	}
+	defer sigAgentA.Close()
+	_, _, _ = sigAgentA.ReadMessage()
+
+	sigMasterB, _, err := ws.Dial(wsBase+"/v1/signal", http.Header{"Authorization": []string{"Bearer " + tokMasterB}}, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial sigMasterB: %v", err)
+	}
+	defer sigMasterB.Close()
+	_, _, _ = sigMasterB.ReadMessage()
+
+	relAgentA, _, err := ws.Dial(wsBase+"/v1/relay", http.Header{"Authorization": []string{"Bearer " + tokAgentA}}, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relAgentA: %v", err)
+	}
+
+	// Drop agent-a's relay connection -> master-a in cluster-a MUST receive peer_offline immediately.
+	_ = relAgentA.Close()
+
+	_ = sigMasterA.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, raw, err := sigMasterA.ReadMessage()
+	if err != nil {
+		t.Fatalf("sigMasterA read peer_offline err: %v", err)
+	}
+	var msg map[string]any
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("unmarshal peer_offline: %v", err)
+	}
+	if msg["type"] != "peer_offline" || msg["node_id"] != "agent-a" {
+		t.Fatalf("unexpected peer_offline payload: %s", string(raw))
+	}
+
+	// Neither cluster-b's master nor agent-a itself should receive the broadcast.
+	_ = sigMasterB.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, leaked, err := sigMasterB.ReadMessage(); err == nil {
+		t.Fatalf("cluster-b leaked peer_offline: %s", string(leaked))
+	}
+	_ = sigAgentA.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if _, selfMsg, err := sigAgentA.ReadMessage(); err == nil {
+		t.Fatalf("agent-a received its own peer_offline: %s", string(selfMsg))
+	}
+}
+
+func TestErrFrameTooBigSendsClose1009(t *testing.T) {
+	secret := []byte("unit-test-secret-32-bytes-minimum!!")
+	h := hub.New(10<<20, 2<<20)
+	srv := server.New(server.Config{
+		KeyRing:       auth.KeyRing{RootSecret: secret},
+		MaxFrameBytes: 4096,
+	}, h)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	tok, _ := auth.MintToken(secret, "c-big", "node-1", "os", time.Hour, time.Now())
+	hdr := http.Header{"Authorization": []string{"Bearer " + tok}}
+
+	for _, endpoint := range []string{"/v1/relay", "/v1/signal"} {
+		t.Run(endpoint, func(t *testing.T) {
+			c, _, err := ws.Dial(wsBase+endpoint, hdr, nil, 5*time.Second)
+			if err != nil {
+				t.Fatalf("dial %s: %v", endpoint, err)
+			}
+			defer c.Close()
+			if endpoint == "/v1/signal" {
+				_, _, _ = c.ReadMessage() // consume registered
+			}
+
+			// Send a frame larger than MaxFrameBytes (4096).
+			oversized := bytes.Repeat([]byte("X"), 5000)
+			if endpoint == "/v1/signal" {
+				_ = c.WriteText(oversized)
+			} else {
+				_ = c.WriteBinary(oversized)
+			}
+
+			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+			_, _, err = c.ReadMessage()
+			if !errors.Is(err, ws.ErrClosed) {
+				t.Fatalf("%s expected ws.ErrClosed (1009), got %v", endpoint, err)
+			}
+			var ce *ws.CloseError
+			if !errors.As(err, &ce) || ce.Code != 1009 {
+				t.Fatalf("%s expected close code 1009, got %v", endpoint, err)
+			}
+		})
+	}
+}
+
+func TestDefaultMaxFrameAllows2MiBPayload(t *testing.T) {
+	secret := []byte("unit-test-secret-32-bytes-minimum!!")
+	// Use 100% default hub.Limits{} (8 MiB node burst, 16 MiB cluster burst)
+	// and default server.Config (8 MiB MaxFrameBytes).
+	h := hub.NewWithConfig(hub.Limits{})
+	srv := server.New(server.Config{
+		KeyRing: auth.KeyRing{RootSecret: secret},
+	}, h)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	tokA, _ := auth.MintToken(secret, "c-2m", "node-a", "master", time.Hour, time.Now())
+	tokB, _ := auth.MintToken(secret, "c-2m", "node-b", "os", time.Hour, time.Now())
+	relA, _, err := ws.Dial(wsBase+"/v1/relay", http.Header{"Authorization": []string{"Bearer " + tokA}}, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relA: %v", err)
+	}
+	defer relA.Close()
+	relB, _, err := ws.Dial(wsBase+"/v1/relay", http.Header{"Authorization": []string{"Bearer " + tokB}}, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relB: %v", err)
+	}
+	defer relB.Close()
+	waitRelayOnline(t, h, "c-2m", "node-a", "node-b")
+
+	// 1. 3 MiB frame node-a -> node-b must pass with default hub.Limits{} (no FlagErrRate!).
+	payload3M := bytes.Repeat([]byte("M"), 3<<20)
+	if err := relA.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{
+		Flags:   hub.FlagData,
+		SrcID:   "node-a",
+		DstID:   "node-b",
+		Payload: payload3M,
+	})); err != nil {
+		t.Fatalf("write 3 MiB frame: %v", err)
+	}
+
+	_ = relB.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, gotRaw, err := relB.ReadMessage()
+	if err != nil {
+		t.Fatalf("read 3 MiB frame: %v", err)
+	}
+	got, err := hub.DecodeRelayFrame(gotRaw)
+	if err != nil || got.Flags != hub.FlagData || len(got.Payload) != len(payload3M) || !bytes.Equal(got.Payload, payload3M) {
+		t.Fatalf("3 MiB payload mismatch: flags=%x len=%d want=%d err=%v", got.Flags, len(got.Payload), len(payload3M), err)
+	}
+
+	// 2. 5.5 MiB frame node-b -> node-a must also pass within default 8 MiB node / 16 MiB cluster burst.
+	payload55M := bytes.Repeat([]byte("N"), (5<<20)+(512<<10))
+	if err := relB.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{
+		Flags:   hub.FlagData,
+		SrcID:   "node-b",
+		DstID:   "node-a",
+		Payload: payload55M,
+	})); err != nil {
+		t.Fatalf("write 5.5 MiB frame: %v", err)
+	}
+
+	_ = relA.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, gotRawA, err := relA.ReadMessage()
+	if err != nil {
+		t.Fatalf("read 5.5 MiB frame: %v", err)
+	}
+	gotA, err := hub.DecodeRelayFrame(gotRawA)
+	if err != nil || gotA.Flags != hub.FlagData || len(gotA.Payload) != len(payload55M) || !bytes.Equal(gotA.Payload, payload55M) {
+		t.Fatalf("5.5 MiB payload mismatch (or unexpected FlagErrRate): flags=%x len=%d want=%d err=%v", gotA.Flags, len(gotA.Payload), len(payload55M), err)
+	}
+	if stats := h.Stats("c-2m"); stats.RateLimitedDrops != 0 {
+		t.Fatalf("expected 0 rate limited drops with default limits, got %d", stats.RateLimitedDrops)
+	}
+}
+
+func TestPenaltyExemptsSmallControlFramesAndNoClusterDoublePenalize(t *testing.T) {
+	secret := []byte("unit-test-secret-32-bytes-minimum!!")
+
+	// Part 1: Cluster-throttled drops must NOT charge node rolling bytes or trigger node penalty.
+	t.Run("cluster_drop_does_not_penalize_node", func(t *testing.T) {
+		var clockMu sync.Mutex
+		fakeNow := time.Date(2026, 12, 31, 11, 0, 0, 0, time.UTC)
+		getNow := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return fakeNow
+		}
+		h := hub.NewWithConfig(hub.Limits{
+			NodeRateBPS:           10 << 20,
+			NodeBurstBytes:        10 << 20,
+			ClusterRateBPS:        1000,
+			ClusterBurstBytes:     1000, // Tight cluster burst: 1st 900B passes, 2nd 900B drops
+			PenaltyThresholdBytes: 1500, // Would trigger if the dropped 2nd 900B were recorded
+			PenaltyBurstBytes:     1 << 20,
+		})
+		h.SetClock(getNow)
+		srv := server.New(server.Config{KeyRing: auth.KeyRing{RootSecret: secret}}, h)
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+		wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+		tokA, _ := auth.MintToken(secret, "c-cl", "node-a", "os", time.Hour, time.Now())
+		tokB, _ := auth.MintToken(secret, "c-cl", "node-b", "master", time.Hour, time.Now())
+		relA, _, _ := ws.Dial(wsBase+"/v1/relay", http.Header{"Authorization": []string{"Bearer " + tokA}}, nil, 5*time.Second)
+		defer relA.Close()
+		relB, _, _ := ws.Dial(wsBase+"/v1/relay", http.Header{"Authorization": []string{"Bearer " + tokB}}, nil, 5*time.Second)
+		defer relB.Close()
+		waitRelayOnline(t, h, "c-cl", "node-a", "node-b")
+
+		p900 := bytes.Repeat([]byte("C"), 850) // encoded raw ~872B <= 1000
+		_ = relA.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{Flags: hub.FlagData, SrcID: "node-a", DstID: "node-b", Payload: p900}))
+		_ = relB.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, _, err := relB.ReadMessage(); err != nil {
+			t.Fatalf("first frame read err: %v", err)
+		}
+		// 2nd frame hits clusterLimiter
+		_ = relA.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{Flags: hub.FlagData, SrcID: "node-a", DstID: "node-b", Payload: p900}))
+		_, errRaw, err := relA.ReadMessage()
+		if err != nil {
+			t.Fatalf("read rate err: %v", err)
+		}
+		f, _ := hub.DecodeRelayFrame(errRaw)
+		if f.Flags != hub.FlagErrRate {
+			t.Fatalf("expected FlagErrRate, got %x", f.Flags)
+		}
+		stats := h.Stats("c-cl")
+		if stats.PenaltyTriggers != 0 {
+			t.Fatalf("cluster-throttled drop double-penalized node! PenaltyTriggers=%d", stats.PenaltyTriggers)
+		}
+	})
+
+	// Part 2: Under active penalty, small control frames (<= 4096B) are exempt AND 512 KiB chunks pass with default 1 MiB penalty burst.
+	t.Run("small_frames_exempt_and_512k_chunk_allowed_under_penalty", func(t *testing.T) {
+		var clockMu sync.Mutex
+		fakeNow := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+		getNow := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return fakeNow
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			fakeNow = fakeNow.Add(d)
+			clockMu.Unlock()
+		}
+		h := hub.NewWithConfig(hub.Limits{
+			NodeRateBPS:           10 << 20,
+			NodeBurstBytes:        10 << 20,
+			ClusterRateBPS:        20 << 20,
+			ClusterBurstBytes:     10 << 20,
+			PenaltyThresholdBytes: 16 << 10, // 16 KiB triggers penalty
+			PenaltyRateBPS:        128 << 10,
+			// PenaltyBurstBytes omitted -> defaults to 1 MiB (hub.DefaultPenaltyBurstBytes)
+		})
+		h.SetClock(getNow)
+		srv := server.New(server.Config{KeyRing: auth.KeyRing{RootSecret: secret}}, h)
+		ts := httptest.NewServer(srv.Handler())
+		defer ts.Close()
+		wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+		tokH, _ := auth.MintToken(secret, "c-ex", "heavy", "os", time.Hour, time.Now())
+		tokM, _ := auth.MintToken(secret, "c-ex", "master", "master", time.Hour, time.Now())
+		relH, _, _ := ws.Dial(wsBase+"/v1/relay", http.Header{"Authorization": []string{"Bearer " + tokH}}, nil, 5*time.Second)
+		defer relH.Close()
+		relM, _, _ := ws.Dial(wsBase+"/v1/relay", http.Header{"Authorization": []string{"Bearer " + tokM}}, nil, 5*time.Second)
+		defer relM.Close()
+		waitRelayOnline(t, h, "c-ex", "heavy", "master")
+
+		// Trigger penalty with 2 x 10 KiB frames (> 16 KiB threshold). Penalty token bucket resets to 0.
+		bulk10k := bytes.Repeat([]byte("B"), 10<<10)
+		for i := 0; i < 2; i++ {
+			_ = relH.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{Flags: hub.FlagData, SrcID: "heavy", DstID: "master", Payload: bulk10k}))
+			_ = relM.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, _, err := relM.ReadMessage(); err != nil {
+				t.Fatalf("read trigger %d: %v", i, err)
+			}
+		}
+
+		// Immediately at t+0 (0 penalty tokens): another 10 KiB bulk frame MUST be rate-limited.
+		_ = relH.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{Flags: hub.FlagData, SrcID: "heavy", DstID: "master", Payload: bulk10k}))
+		_, errRaw, err := relH.ReadMessage()
+		if err != nil {
+			t.Fatalf("read bulk FlagErrRate: %v", err)
+		}
+		if f, _ := hub.DecodeRelayFrame(errRaw); f.Flags != hub.FlagErrRate {
+			t.Fatalf("expected FlagErrRate for bulk frame under penalty, got %x", f.Flags)
+		}
+
+		// Immediately at t+0 (STILL 0 penalty tokens!): small control/heartbeat frame (<= 4096B) MUST succeed!
+		smallCtrl := bytes.Repeat([]byte("H"), 1024)
+		_ = relH.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{Flags: hub.FlagData, SrcID: "heavy", DstID: "master", Payload: smallCtrl}))
+		_ = relM.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, gotSmallRaw, err := relM.ReadMessage()
+		if err != nil {
+			t.Fatalf("small control frame blocked under penalty: %v", err)
+		}
+		if f, _ := hub.DecodeRelayFrame(gotSmallRaw); !bytes.Equal(f.Payload, smallCtrl) {
+			t.Fatalf("unexpected small control frame payload len=%d", len(f.Payload))
+		}
+
+		// Advance clock 5s -> 5 * 128 KiB = 640 KiB penalty tokens (< 1 MiB DefaultPenaltyBurstBytes).
+		// A 512 KiB file chunk MUST now pass (previously 100% dropped with 256 KiB burst cap).
+		advance(5 * time.Second)
+		chunk512k := bytes.Repeat([]byte("F"), 512<<10)
+		_ = relH.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{Flags: hub.FlagData, SrcID: "heavy", DstID: "master", Payload: chunk512k}))
+		_ = relM.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, got512Raw, err := relM.ReadMessage()
+		if err != nil {
+			t.Fatalf("512 KiB chunk dropped under penalty despite 1 MiB burst: %v", err)
+		}
+		if f, _ := hub.DecodeRelayFrame(got512Raw); len(f.Payload) != len(chunk512k) {
+			t.Fatalf("unexpected 512 KiB chunk len=%d", len(f.Payload))
+		}
+	})
+}
+
+func TestHubCloseAllSends1001AndServerPingKeepsIdleConnAlive(t *testing.T) {
+	secret := []byte("unit-test-secret-32-bytes-minimum!!")
+	h := hub.NewWithConfig(hub.Limits{
+		PingInterval:    50 * time.Millisecond,
+		ReadIdleTimeout: 180 * time.Millisecond,
+	})
+	srv := server.New(server.Config{
+		KeyRing: auth.KeyRing{RootSecret: secret},
+	}, h)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	tok, _ := auth.MintToken(secret, "c-life", "node-life", "os", time.Hour, time.Now())
+	hdr := http.Header{"Authorization": []string{"Bearer " + tok}}
+
+	sig, _, err := ws.Dial(wsBase+"/v1/signal", hdr, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial sig: %v", err)
+	}
+	defer sig.Close()
+	_, _, _ = sig.ReadMessage() // registered
+
+	rel, _, err := ws.Dial(wsBase+"/v1/relay", hdr, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial rel: %v", err)
+	}
+	defer rel.Close()
+
+	// Keep reading in background on both connections so ws.Conn auto-replies OpPong to server OpPing.
+	sigErrCh := make(chan error, 1)
+	relErrCh := make(chan error, 1)
+	relPongCh := make(chan struct{}, 1)
+	go func() {
+		for {
+			_, _, err := sig.ReadMessage()
+			if err != nil {
+				sigErrCh <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		for {
+			_, raw, err := rel.ReadMessage()
+			if err != nil {
+				relErrCh <- err
+				return
+			}
+			if f, decErr := hub.DecodeRelayFrame(raw); decErr == nil && f.Flags == hub.FlagPong {
+				select {
+				case relPongCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}()
+
+	// Wait 320ms (> 180ms ReadIdleTimeout) without sending any application frames;
+	// server's 50ms OpPing -> client OpPong must keep both connections alive!
+	time.Sleep(320 * time.Millisecond)
+	select {
+	case err := <-sigErrCh:
+		t.Fatalf("signal conn died despite server OpPing keepalive: %v", err)
+	case err := <-relErrCh:
+		t.Fatalf("relay conn died despite server OpPing keepalive: %v", err)
+	default:
+	}
+
+	// Prove relay is still alive by sending FlagPing and getting FlagPong.
+	if err := rel.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{
+		Flags: hub.FlagPing,
+		SrcID: "node-life",
+		DstID: "neo-relay",
+	})); err != nil {
+		t.Fatalf("write FlagPing: %v", err)
+	}
+	select {
+	case <-relPongCh:
+	case err := <-relErrCh:
+		t.Fatalf("relay errored waiting for FlagPong: %v", err)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for FlagPong after idle keepalive")
+	}
+
+	// Now test Hub.CloseAll(1001, "going away") closes both active connections with 1001!
+	h.CloseAll(1001, "going away")
+
+	check1001 := func(name string, ch <-chan error) {
+		t.Helper()
+		select {
+		case err := <-ch:
+			var ce *ws.CloseError
+			if !errors.As(err, &ce) || ce.Code != 1001 || ce.Reason != "going away" {
+				t.Fatalf("%s expected close 1001 'going away', got %v", name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s did not receive close 1001", name)
+		}
+	}
+	check1001("signal", sigErrCh)
+	check1001("relay", relErrCh)
+}
+
+func TestPenaltySmallFrameControlLimiterBlocks4KiBFloodBypass(t *testing.T) {
+	secret := []byte("unit-test-secret-32-bytes-minimum!!")
+	var clockMu sync.Mutex
+	fakeNow := time.Date(2026, 12, 31, 13, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(d)
+		clockMu.Unlock()
+	}
+
+	h := hub.NewWithConfig(hub.Limits{
+		NodeRateBPS:           5 << 20, // 5 MiB/s normal rate
+		NodeBurstBytes:        8 << 20,
+		ClusterRateBPS:        20 << 20,
+		ClusterBurstBytes:     16 << 20,
+		PenaltyThresholdBytes: 16 << 10, // trigger penalty quickly
+		PenaltyRateBPS:        128 << 10,
+		// PenaltyControlRateBPS & PenaltyControlBurstBytes left at defaults: 32 KiB/s, 16 KiB burst.
+	})
+	h.SetClock(getNow)
+	srv := server.New(server.Config{KeyRing: auth.KeyRing{RootSecret: secret}}, h)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	tokH, _ := auth.MintToken(secret, "c-ctrl", "heavy", "os", time.Hour, time.Now())
+	tokM, _ := auth.MintToken(secret, "c-ctrl", "master", "master", time.Hour, time.Now())
+	relH, _, err := ws.Dial(wsBase+"/v1/relay", http.Header{"Authorization": []string{"Bearer " + tokH}}, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial heavy: %v", err)
+	}
+	defer relH.Close()
+	relM, _, err := ws.Dial(wsBase+"/v1/relay", http.Header{"Authorization": []string{"Bearer " + tokM}}, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial master: %v", err)
+	}
+	defer relM.Close()
+	waitRelayOnline(t, h, "c-ctrl", "heavy", "master")
+
+	// Trigger penalty with 2 x 10 KiB frames (> 16 KiB threshold).
+	bulk10k := bytes.Repeat([]byte("B"), 10<<10)
+	for i := 0; i < 2; i++ {
+		if err := relH.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{
+			Flags:   hub.FlagData,
+			SrcID:   "heavy",
+			DstID:   "master",
+			Payload: bulk10k,
+		})); err != nil {
+			t.Fatalf("trigger write %d: %v", i, err)
+		}
+		_ = relM.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, _, err := relM.ReadMessage(); err != nil {
+			t.Fatalf("trigger read %d: %v", i, err)
+		}
+	}
+
+	// 1. Steady small heartbeats (<= 4096 B) at <= 32 KiB/s MUST pass cleanly!
+	// Send 1 KiB heartbeat every 100ms (= ~10 KiB/s <= 32 KiB/s) across 1s.
+	hb := bytes.Repeat([]byte("H"), 1024)
+	for i := 0; i < 10; i++ {
+		advance(100 * time.Millisecond)
+		if err := relH.WriteBinary(hub.EncodeRelayFrame(hub.RelayFrame{
+			Flags:   hub.FlagData,
+			SrcID:   "heavy",
+			DstID:   "master",
+			Payload: hb,
+		})); err != nil {
+			t.Fatalf("write hb %d: %v", i, err)
+		}
+		_ = relM.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, raw, err := relM.ReadMessage()
+		if err != nil {
+			t.Fatalf("read hb %d: %v", i, err)
+		}
+		if f, decErr := hub.DecodeRelayFrame(raw); decErr != nil || !bytes.Equal(f.Payload, hb) {
+			t.Fatalf("hb %d payload mismatch: err=%v", i, decErr)
+		}
+	}
+
+	// 2. Attempt 5 MiB/s flood by splitting into 4000B frames (encoded ~4021B <= 4096B) over 1 second
+	// (20 ticks of 50ms, sending 10 frames per tick = 200 frames = ~800 KiB attempted in 1s).
+	// Dedicated 32 KiB/s (16 KiB burst) controlLimiter MUST bound delivered bytes to <= 48 KiB + 4 KiB margin!
+	chunk4k := bytes.Repeat([]byte("4"), 4000)
+	frame4k := hub.EncodeRelayFrame(hub.RelayFrame{
+		Flags:   hub.FlagData,
+		SrcID:   "heavy",
+		DstID:   "master",
+		Payload: chunk4k,
+	})
+	if len(frame4k) > hub.DefaultPenaltyExemptBytes {
+		t.Fatalf("test bug: encoded 4k frame len=%d > %d", len(frame4k), hub.DefaultPenaltyExemptBytes)
+	}
+
+	var deliveredFrames atomic.Int64
+	var deliveredBytes atomic.Int64
+	var rateDrops atomic.Int64
+	var wg sync.WaitGroup
+	stopReaders := make(chan struct{})
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for {
+			_ = relM.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			_, raw, err := relM.ReadMessage()
+			if err != nil {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					continue
+				}
+			}
+			if f, decErr := hub.DecodeRelayFrame(raw); decErr == nil && f.Flags == hub.FlagData {
+				deliveredFrames.Add(1)
+				deliveredBytes.Add(int64(len(raw)))
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			_ = relH.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			_, raw, err := relH.ReadMessage()
+			if err != nil {
+				select {
+				case <-stopReaders:
+					return
+				default:
+					continue
+				}
+			}
+			if f, decErr := hub.DecodeRelayFrame(raw); decErr == nil && f.Flags == hub.FlagErrRate {
+				rateDrops.Add(1)
+			}
+		}
+	}()
+
+	const totalAttempts = 200
+	for tick := 0; tick < 20; tick++ {
+		advance(50 * time.Millisecond)
+		for j := 0; j < 10; j++ {
+			if err := relH.WriteBinary(frame4k); err != nil {
+				t.Fatalf("flood write tick=%d j=%d: %v", tick, j, err)
+			}
+		}
+		// Let server process this tick's frames at the current fakeNow before advancing.
+		deadline := time.Now().Add(2 * time.Second)
+		wantProcessed := int64((tick + 1) * 10)
+		for deliveredFrames.Load()+rateDrops.Load() < wantProcessed {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for server to process flood tick %d (delivered=%d drops=%d)",
+					tick, deliveredFrames.Load(), rateDrops.Load())
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+
+	close(stopReaders)
+	wg.Wait()
+
+	gotBytes := deliveredBytes.Load()
+	gotDrops := rateDrops.Load()
+	// At 16 KiB initial burst + 1.0s * 32 KiB/s refill = 48 KiB max in 1 second.
+	if gotBytes == 0 {
+		t.Fatalf("expected some small control frames to pass under controlLimiter, got 0")
+	}
+	if gotBytes > 52<<10 {
+		t.Fatalf("4 KiB flood bypassed penalty throttle! delivered %d bytes in 1s (want <= 52 KiB)", gotBytes)
+	}
+	if gotDrops < totalAttempts-15 {
+		t.Fatalf("expected majority of 4 KiB flood frames to be rate-limited, got drops=%d/%d", gotDrops, totalAttempts)
+	}
+}
+
+func TestSendQueueByteCapEvictsBeforeSlotCount(t *testing.T) {
+	secret := []byte("unit-test-secret-32-bytes-minimum!!")
+	// Large SendQueueSize (256) with default MaxSendQueueBytes (16 MiB):
+	// blasting 2 MiB frames to a non-reading receiver must trigger send_queue_overflow
+	// well before 256 frames (proving byte cap bounds memory <= 16 MiB).
+	h := hub.NewWithConfig(hub.Limits{
+		NodeRateBPS:           500 << 20,
+		NodeBurstBytes:        500 << 20,
+		ClusterRateBPS:        500 << 20,
+		ClusterBurstBytes:     500 << 20,
+		PenaltyThresholdBytes: 1 << 30,
+		SendQueueSize:         256,
+		// MaxSendQueueBytes omitted -> defaults to hub.DefaultMaxSendQueueBytes (16 MiB).
+	})
+	srv := server.New(server.Config{
+		KeyRing: auth.KeyRing{RootSecret: secret},
+	}, h)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	tokMaster, _ := auth.MintToken(secret, "c-qcap", "master-neo", "master", time.Hour, time.Now())
+	tokSlow, _ := auth.MintToken(secret, "c-qcap", "slow-oom", "os", time.Hour, time.Now())
+	hdrMaster := http.Header{"Authorization": []string{"Bearer " + tokMaster}}
+	hdrSlow := http.Header{"Authorization": []string{"Bearer " + tokSlow}}
+
+	sigMaster, _, err := ws.Dial(wsBase+"/v1/signal", hdrMaster, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial sigMaster: %v", err)
+	}
+	defer sigMaster.Close()
+	_, _, _ = sigMaster.ReadMessage() // registered
+
+	relMaster, _, err := ws.Dial(wsBase+"/v1/relay", hdrMaster, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relMaster: %v", err)
+	}
+	defer relMaster.Close()
+
+	relSlow, _, err := ws.Dial(wsBase+"/v1/relay", hdrSlow, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relSlow: %v", err)
+	}
+	defer relSlow.Close()
+	waitRelayOnline(t, h, "c-qcap", "master-neo", "slow-oom")
+
+	offlineCh := make(chan hub.RelayFrame, 1)
+	go func() {
+		for {
+			_, raw, err := relMaster.ReadMessage()
+			if err != nil {
+				return
+			}
+			if f, decErr := hub.DecodeRelayFrame(raw); decErr == nil && f.Flags == hub.FlagErrOffline {
+				select {
+				case offlineCh <- f:
+				default:
+				}
+				return
+			}
+		}
+	}()
+
+	chunk2M := bytes.Repeat([]byte("Q"), 2<<20)
+	frame2M := hub.EncodeRelayFrame(hub.RelayFrame{
+		Flags:   hub.FlagData,
+		SrcID:   "master-neo",
+		DstID:   "slow-oom",
+		Payload: chunk2M,
+	})
+
+	sentBeforeEvict := 0
+	evicted := false
+	// Send up to 48 frames (well below SendQueueSize=256); 16 MiB cap + kernel socket buffer
+	// must trigger eviction in far fewer than 48 frames.
+	for i := 0; i < 48 && !evicted; i++ {
+		if err := relMaster.WriteBinary(frame2M); err != nil {
+			t.Fatalf("write 2 MiB frame %d: %v", i, err)
+		}
+		sentBeforeEvict++
+		select {
+		case f := <-offlineCh:
+			if string(f.Payload) != "slow-oom" {
+				t.Fatalf("unexpected FlagErrOffline payload %q", string(f.Payload))
+			}
+			evicted = true
+		default:
+		}
+	}
+	if !evicted {
+		select {
+		case f := <-offlineCh:
+			if string(f.Payload) != "slow-oom" {
+				t.Fatalf("unexpected FlagErrOffline payload %q", string(f.Payload))
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("slow-oom was not evicted by 16 MiB sendCh byte cap after %d x 2 MiB frames", sentBeforeEvict)
+		}
+	}
+	if sentBeforeEvict >= 64 {
+		t.Fatalf("expected eviction well below SendQueueSize=256, sent=%d", sentBeforeEvict)
+	}
+
+	// Verify peer_offline signal arrives on master.
+	_ = sigMaster.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, sigRaw, err := sigMaster.ReadMessage()
+	if err != nil {
+		t.Fatalf("read peer_offline: %v", err)
+	}
+	var sm hub.SignalMsg
+	if err := json.Unmarshal(sigRaw, &sm); err != nil || sm.Type != "peer_offline" || sm.NodeID != "slow-oom" {
+		t.Fatalf("expected peer_offline for slow-oom, got: %s", string(sigRaw))
+	}
+}
+
+func TestReplacementFenceAlwaysSendsClose4001UnderTraffic(t *testing.T) {
+	secret := []byte("unit-test-secret-32-bytes-minimum!!")
+	h := hub.NewWithConfig(hub.Limits{
+		NodeRateBPS:           100 << 20,
+		NodeBurstBytes:        100 << 20,
+		ClusterRateBPS:        100 << 20,
+		ClusterBurstBytes:     100 << 20,
+		PenaltyThresholdBytes: 500 << 20,
+	})
+	srv := server.New(server.Config{KeyRing: auth.KeyRing{RootSecret: secret}}, h)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http")
+
+	tokMaster, _ := auth.MintToken(secret, "c-fence", "master", "master", time.Hour, time.Now())
+	tokAgent, _ := auth.MintToken(secret, "c-fence", "agent", "os", time.Hour, time.Now())
+	hdrMaster := http.Header{"Authorization": []string{"Bearer " + tokMaster}}
+	hdrAgent := http.Header{"Authorization": []string{"Bearer " + tokAgent}}
+
+	relMaster, _, err := ws.Dial(wsBase+"/v1/relay", hdrMaster, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial relMaster: %v", err)
+	}
+	defer relMaster.Close()
+
+	// Drain frames received by master in background.
+	go func() {
+		for {
+			if _, _, err := relMaster.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}()
+
+	// Run 10 back-to-back replacements while oldConn is actively sending & receiving frames
+	// so both the replacement fence AND writeLoop race are exercised.
+	pingFrame := hub.EncodeRelayFrame(hub.RelayFrame{
+		Flags: hub.FlagPing,
+		SrcID: "agent",
+		DstID: "neo-relay",
+	})
+	dataFrame := hub.EncodeRelayFrame(hub.RelayFrame{
+		Flags:   hub.FlagData,
+		SrcID:   "agent",
+		DstID:   "master",
+		Payload: []byte("active-traffic"),
+	})
+
+	cur, _, err := ws.Dial(wsBase+"/v1/relay", hdrAgent, nil, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dial initial agent: %v", err)
+	}
+	waitRelayOnline(t, h, "c-fence", "master", "agent")
+	for i := 0; i < 10; i++ {
+		oldConn := cur
+		errCh := make(chan error, 1)
+		stopSend := make(chan struct{})
+		go func() {
+			for {
+				_ = oldConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+				_, _, rerr := oldConn.ReadMessage()
+				if rerr != nil {
+					errCh <- rerr
+					return
+				}
+			}
+		}()
+		go func() {
+			for {
+				select {
+				case <-stopSend:
+					return
+				default:
+					if werr := oldConn.WriteBinary(pingFrame); werr != nil {
+						return
+					}
+					if werr := oldConn.WriteBinary(dataFrame); werr != nil {
+						return
+					}
+				}
+			}
+		}()
+
+		time.Sleep(5 * time.Millisecond)
+		nextConn, _, err := ws.Dial(wsBase+"/v1/relay", hdrAgent, nil, 5*time.Second)
+		if err != nil {
+			close(stopSend)
+			t.Fatalf("iter %d dial replacement: %v", i, err)
+		}
+
+		select {
+		case rerr := <-errCh:
+			close(stopSend)
+			_ = oldConn.Close()
+			var ce *ws.CloseError
+			if !errors.As(rerr, &ce) || ce.Code != 4001 {
+				t.Fatalf("iter %d: expected close code 4001 on replaced active conn, got %v", i, rerr)
+			}
+		case <-time.After(3 * time.Second):
+			close(stopSend)
+			_ = oldConn.Close()
+			t.Fatalf("iter %d: timed out waiting for close 4001", i)
+		}
+		cur = nextConn
+	}
+	_ = cur.Close()
 }

@@ -22,6 +22,8 @@ import { renderRecoveryConsoleHtml } from "./console-html.ts";
 import type { RecoveryStateStore, StreamFrame } from "./state.ts";
 
 const MAX_PROXY_BODY_BYTES = 24 * 1024 * 1024;
+/** Covers 11-min kernel install, 3-min remote device update, and 10-min file transfer. */
+const UPSTREAM_REQUEST_TIMEOUT_MS = 660_000;
 
 const CONSOLE_CSP =
   "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
@@ -180,13 +182,19 @@ function writeSseFrame(res: http.ServerResponse, frame: StreamFrame): void {
   }
 }
 
+export function formatUpstreamProxyErrorReason(err: Error): string {
+  const code = (err as NodeJS.ErrnoException).code;
+  const prefix = typeof code === "string" && code.length > 0 ? `${code}: ` : "";
+  const msg = err.message || "unknown error";
+  return `Proxy upstream error: ${prefix}${msg}`;
+}
+
 export class EntryPointServer {
   private readonly options: EntryPointOptions;
   private readonly consoleHtml: string;
   private readonly upstreamAgent = new http.Agent({
-    keepAlive: true,
+    keepAlive: false,
     maxSockets: 64,
-    keepAliveMsecs: 30_000,
   });
   private server: http.Server | null = null;
   private boundPort: number;
@@ -231,6 +239,9 @@ export class EntryPointServer {
 
     const addr = server.address() as AddressInfo | null;
     this.boundPort = addr?.port ?? this.options.port;
+    server.on("error", (err: Error) => {
+      process.stderr.write(`[neo-recovery] EntryPoint server error: ${err.message}\n`);
+    });
     this.server = server;
     return this.boundPort;
   }
@@ -464,6 +475,42 @@ export class EntryPointServer {
     sendJson(res, 503, { error: "Neo service is currently recovering", phase: snap.phase });
   }
 
+  private sendTransientProxyError(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    method: string,
+    pathname: string,
+  ): void {
+    if (res.headersSent || res.writableEnded) return;
+    const headOnly = method === "HEAD";
+    const isApi = pathname === "/api" || pathname.startsWith("/api/");
+    const accept = typeof req.headers.accept === "string" ? req.headers.accept.toLowerCase() : "";
+    if (isApi || accept.includes("application/json") || (method !== "GET" && !headOnly)) {
+      const buf = Buffer.from(
+        JSON.stringify({
+          error: "Upstream Neo request failed transiently; please retry",
+          phase: "healthy",
+          transient: true,
+        }),
+        "utf8",
+      );
+      res.writeHead(502, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": buf.byteLength,
+        "Cache-Control": "no-store",
+      });
+      res.end(headOnly ? undefined : buf);
+      return;
+    }
+    const buf = Buffer.from("502 Bad Gateway: Upstream Neo request failed transiently; please retry.\n", "utf8");
+    res.writeHead(502, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Length": buf.byteLength,
+      "Cache-Control": "no-store",
+    });
+    res.end(headOnly ? undefined : buf);
+  }
+
   private async proxyToNeo(
     req: http.IncomingMessage,
     res: http.ServerResponse,
@@ -478,6 +525,8 @@ export class EntryPointServer {
       if (HOP_BY_HOP_HEADERS.has(lower)) continue;
       headers[lower] = val;
     }
+    // Always use a fresh loopback connection to Neo to avoid 30s idle keep-alive socket hang up races.
+    headers.connection = "close";
 
     // Neo's strict HTTP/1.1 server rejects `Transfer-Encoding: chunked` with 411;
     // normalize chunked bodies to an exact `Content-Length`.
@@ -495,13 +544,34 @@ export class EntryPointServer {
 
     await new Promise<void>((resolve) => {
       let done = false;
+      let clientAborted = false;
+      let upstreamResponded = false;
+      let upstreamReq: http.ClientRequest | undefined;
+
+      const onClientAbort = () => {
+        if (done) return;
+        clientAborted = true;
+        upstreamReq?.destroy();
+        finish();
+      };
+      const onResClose = () => {
+        if (!res.writableEnded && !done) {
+          clientAborted = true;
+          upstreamReq?.destroy();
+          finish();
+        }
+      };
+
       const finish = () => {
         if (done) return;
         done = true;
+        req.off("aborted", onClientAbort);
+        req.off("error", onClientAbort);
+        res.off("close", onResClose);
         resolve();
       };
 
-      const upstreamReq = http.request(
+      upstreamReq = http.request(
         {
           host: "127.0.0.1",
           port: targetPort,
@@ -511,7 +581,8 @@ export class EntryPointServer {
           headers,
         },
         (upstreamRes) => {
-          if (res.headersSent) {
+          upstreamResponded = true;
+          if (done || clientAborted || res.headersSent) {
             upstreamRes.resume();
             finish();
             return;
@@ -525,31 +596,54 @@ export class EntryPointServer {
           res.writeHead(upstreamRes.statusCode ?? 502, outHeaders);
           upstreamRes.pipe(res);
           upstreamRes.once("end", finish);
+          upstreamRes.once("aborted", () => {
+            if (!res.writableEnded) res.destroy();
+            finish();
+          });
           upstreamRes.once("error", () => {
             if (!res.writableEnded) res.destroy();
             finish();
           });
+          upstreamRes.once("close", () => {
+            if (!done && !upstreamRes.complete) {
+              if (!res.writableEnded) res.destroy();
+              finish();
+            }
+          });
         },
       );
 
-      upstreamReq.setTimeout(120_000, () => {
-        upstreamReq.destroy(new Error("Upstream Neo request timed out"));
+      upstreamReq.setTimeout(UPSTREAM_REQUEST_TIMEOUT_MS, () => {
+        upstreamReq?.destroy(new Error("Upstream Neo request timed out"));
       });
 
       upstreamReq.on("error", (err) => {
-        this.options.hooks.onProxyError(`Proxy upstream error: ${err.message}`);
+        if (clientAborted || done) {
+          finish();
+          return;
+        }
+        if (upstreamResponded || res.headersSent) {
+          if (upstreamReq) {
+            req.unpipe(upstreamReq);
+          }
+          return;
+        }
+        this.options.hooks.onProxyError(formatUpstreamProxyErrorReason(err));
         if (!res.headersSent) {
-          this.serveDegradedOrRecovery(req, res, method, pathname);
+          if (this.options.store.snapshot().phase !== "healthy") {
+            this.serveDegradedOrRecovery(req, res, method, pathname);
+          } else {
+            this.sendTransientProxyError(req, res, method, pathname);
+          }
         } else if (!res.writableEnded) {
           res.destroy();
         }
         finish();
       });
 
-      req.once("aborted", () => {
-        upstreamReq.destroy();
-        finish();
-      });
+      req.once("aborted", onClientAbort);
+      req.once("error", onClientAbort);
+      res.once("close", onResClose);
 
       if (bufferedBody !== undefined) {
         upstreamReq.end(bufferedBody);

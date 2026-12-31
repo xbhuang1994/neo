@@ -91,7 +91,14 @@ const CONFIG_KEY = "device-config";
 
 const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 const DEFAULT_PEER_SYNC_INTERVAL_MS = 15_000;
+const DEFAULT_STALE_SWEEP_INTERVAL_MS = 30_000;
+const DEFAULT_STALE_OFFLINE_MS = 95_000;
+const DEFAULT_RECONNECT_GRACE_MS = 30_000;
+const DEFAULT_PROBE_COOLDOWN_MS = 15_000;
+const FAILED_PROBE_COOLDOWN_MS = 60_000;
+const MAX_CONCURRENT_PROBES = 4;
 const MAX_UPLINK_SEQ_HISTORY = 64;
+const PRE_UNREACHABLE_STATUS_KEY = "_preUnreachableStatus";
 
 const FORBIDDEN_ACTIONS: ReadonlySet<string> = new Set([
   "factory_reset",
@@ -480,10 +487,16 @@ export interface DeviceManagerOptions {
   pingIntervalMs?: number;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
+  stabilityWindowMs?: number;
+  connectTimeoutMs?: number;
   localRelayEnvPath?: string;
   agentVersion?: string;
   masterVersion?: string;
   peerSyncIntervalMs?: number;
+  staleSweepIntervalMs?: number;
+  staleOfflineMs?: number;
+  reconnectGraceMs?: number;
+  probeCooldownMs?: number;
   geoLookupFn?: IpGeoLookupFn;
   nowMs?: () => number;
 }
@@ -502,10 +515,17 @@ export class DeviceManager {
   private readonly pingIntervalMs?: number;
   private readonly reconnectBaseMs?: number;
   private readonly reconnectMaxMs?: number;
+  private readonly stabilityWindowMs?: number;
+  private readonly connectTimeoutMs?: number;
   private readonly localRelayEnvPathOverride?: string;
   private readonly agentVersion: string;
   private readonly masterVersion: string;
   private readonly peerSyncIntervalMs: number;
+  private readonly staleSweepIntervalMs: number;
+  private readonly staleOfflineMs: number;
+  private readonly reconnectGraceMs: number;
+  private readonly probeCooldownMs: number;
+  private readonly nowMs: () => number;
   private readonly geoResolver: IpGeoResolver;
   private readonly enrollment: EnrollmentManager;
   private readonly fileTransfer: FileTransferManager;
@@ -513,13 +533,20 @@ export class DeviceManager {
 
   private config: DeviceConfig | null = null;
   private relayClient: RelayClient | null = null;
+  private staleSweepTimer: ReturnType<typeof setInterval> | null = null;
   private readonly pendingTier1Rpcs = new Map<string, PendingRpc>();
   private readonly pendingMcuRpcs = new Map<string, PendingRpc>();
   private readonly actionRiskOverrides = new Map<string, DeviceRiskLevel>();
   private readonly syncingSandboxDevices = new Set<string>();
   private readonly locationLookups = new Map<string, Promise<string | null>>();
+  private readonly lastProbeAtMs = new Map<string, number>();
+  private readonly probeNextAllowedAtMs = new Map<string, number>();
+  private readonly probeFailureCount = new Map<string, number>();
+  private readonly probeInFlight = new Set<string>();
+  private relayConnectedAtMs = 0;
   private lastPeerSyncMs = 0;
   private peerSyncInFlight: Promise<number> | null = null;
+  private forcedPeerSyncInFlight: Promise<number> | null = null;
   private closed = false;
 
   constructor(options: DeviceManagerOptions) {
@@ -532,10 +559,17 @@ export class DeviceManager {
     this.pingIntervalMs = options.pingIntervalMs;
     this.reconnectBaseMs = options.reconnectBaseMs;
     this.reconnectMaxMs = options.reconnectMaxMs;
+    this.stabilityWindowMs = options.stabilityWindowMs;
+    this.connectTimeoutMs = options.connectTimeoutMs;
     this.localRelayEnvPathOverride = options.localRelayEnvPath;
     this.masterVersion = options.masterVersion?.trim() || VERSION;
     this.agentVersion = options.agentVersion?.trim() || process.env.NEO_AGENT_VERSION?.trim() || this.masterVersion;
     this.peerSyncIntervalMs = options.peerSyncIntervalMs ?? DEFAULT_PEER_SYNC_INTERVAL_MS;
+    this.staleSweepIntervalMs = options.staleSweepIntervalMs ?? DEFAULT_STALE_SWEEP_INTERVAL_MS;
+    this.staleOfflineMs = options.staleOfflineMs ?? DEFAULT_STALE_OFFLINE_MS;
+    this.reconnectGraceMs = options.reconnectGraceMs ?? DEFAULT_RECONNECT_GRACE_MS;
+    this.probeCooldownMs = options.probeCooldownMs ?? DEFAULT_PROBE_COOLDOWN_MS;
+    this.nowMs = options.nowMs ?? (() => Date.now());
     this.geoResolver = new IpGeoResolver({
       fetchFn: this.fetchFn,
       lookupFn: options.geoLookupFn,
@@ -671,9 +705,18 @@ export class DeviceManager {
     };
 
     if (this.relayClient) {
+      this.stopStaleSweepLoop();
       this.relayClient.close();
       this.relayClient = null;
     }
+    this.relayConnectedAtMs = 0;
+    this.lastPeerSyncMs = 0;
+    this.peerSyncInFlight = null;
+    this.forcedPeerSyncInFlight = null;
+    this.lastProbeAtMs.clear();
+    this.probeNextAllowedAtMs.clear();
+    this.probeFailureCount.clear();
+    this.probeInFlight.clear();
     this.config = next;
     if (opts.persist) {
       this.store.set(CONFIG_KEY, next);
@@ -877,31 +920,68 @@ export class DeviceManager {
       pingIntervalMs: this.pingIntervalMs,
       reconnectBaseMs: this.reconnectBaseMs,
       reconnectMaxMs: this.reconnectMaxMs,
+      stabilityWindowMs: this.stabilityWindowMs,
+      connectTimeoutMs: this.connectTimeoutMs,
       onFrame: (frame) => this.handleRelayFrame(frame),
       onSignal: (sig) => this.handleSignal(sig),
       onRelayError: (err) => this.handleRelayError(err),
       onStateChange: (state) => {
+        if (this.closed || this.relayClient !== client) return;
         if (state === "connected") {
+          this.relayConnectedAtMs = this.nowMs();
           this.updateBoard("ready", `Connected to relay (${cfg.clusterId})`);
-          void this.syncRelayPeers({ force: true });
+          void this.syncRelayPeers({ force: true }).catch(() => {});
         } else if (state === "reconnecting") {
+          this.relayConnectedAtMs = 0;
           this.updateBoard("waiting", "Reconnecting to relay");
+          this.fileTransfer.failAll("Relay disconnected");
         } else if (state === "closed") {
+          this.relayConnectedAtMs = 0;
           this.updateBoard("waiting", "Relay disconnected");
+          this.fileTransfer.failAll("Relay disconnected");
         }
       },
       onLogError: (message) => {
+        if (this.closed || this.relayClient !== client) return;
         this.updateBoard("error", message);
       },
     });
     this.relayClient = client;
+    this.startStaleSweepLoop();
     try {
       await client.connect();
     } catch (error) {
-      this.updateBoard(
-        "waiting",
-        `Relay initial connect pending retry: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      if (!this.closed && this.relayClient === client) {
+        this.updateBoard(
+          "waiting",
+          `Relay initial connect pending retry: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+  }
+
+  private startStaleSweepLoop(): void {
+    this.stopStaleSweepLoop();
+    if (this.closed || this.staleSweepIntervalMs <= 0) return;
+    this.staleSweepTimer = setInterval(() => {
+      if (this.closed || !this.config?.enabled) return;
+      if (this.relayClient?.isRelayConnected()) {
+        void this.syncRelayPeers({ force: true }).catch(() => {});
+      }
+    }, this.staleSweepIntervalMs);
+    if (
+      typeof this.staleSweepTimer === "object" &&
+      this.staleSweepTimer !== null &&
+      "unref" in this.staleSweepTimer
+    ) {
+      (this.staleSweepTimer as { unref?: () => void }).unref?.();
+    }
+  }
+
+  private stopStaleSweepLoop(): void {
+    if (this.staleSweepTimer !== null) {
+      clearInterval(this.staleSweepTimer);
+      this.staleSweepTimer = null;
     }
   }
 
@@ -909,6 +989,14 @@ export class DeviceManager {
   async stop(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.stopStaleSweepLoop();
+    this.relayConnectedAtMs = 0;
+    this.peerSyncInFlight = null;
+    this.forcedPeerSyncInFlight = null;
+    this.lastProbeAtMs.clear();
+    this.probeNextAllowedAtMs.clear();
+    this.probeFailureCount.clear();
+    this.probeInFlight.clear();
     this.fileTransfer.failAll("DeviceManager stopped");
     if (this.relayClient) {
       this.relayClient.close();
@@ -1039,7 +1127,8 @@ export class DeviceManager {
   ): DeviceTwin {
     const cfg = this.requireConfig();
     const existing = this.getDevice(manifest.device_id);
-    const now = nowIso();
+    const nowMs = this.nowMs();
+    const now = new Date(nowMs).toISOString();
     const explicitMcpSummary =
       manifest.mcp_summary !== undefined ? normalizeMcpSummary(manifest.mcp_summary) : undefined;
     const preservedMcpSummary = explicitMcpSummary ?? existing?.manifest?.mcp_summary;
@@ -1113,10 +1202,14 @@ export class DeviceManager {
       }
     }
 
-    const reportedState: Record<string, unknown> =
+    let reportedState: Record<string, unknown> =
       normalizedManifest.tier === "os" && sandboxLevel !== undefined
         ? { ...(existing?.reportedState ?? {}), sandboxLevel }
-        : existing?.reportedState ?? {};
+        : { ...(existing?.reportedState ?? {}) };
+    const nextStatus: DeviceStatus = opts.status ?? "online";
+    if (nextStatus !== "unreachable_via_relay" && PRE_UNREACHABLE_STATUS_KEY in reportedState) {
+      delete reportedState[PRE_UNREACHABLE_STATUS_KEY];
+    }
 
     const twin: DeviceTwin = {
       deviceId: normalizedManifest.device_id,
@@ -1159,7 +1252,7 @@ export class DeviceManager {
       lastAckedSeqId: existing?.lastAckedSeqId ?? 0,
       ...(existing?.seenUplinkSeqIds ? { seenUplinkSeqIds: existing.seenUplinkSeqIds } : {}),
       lastSeenAt: now,
-      lastSeenMs: Date.now(),
+      lastSeenMs: nowMs,
       updatedAt: now,
     };
     const saved = this.saveDevice(twin);
@@ -1187,146 +1280,337 @@ export class DeviceManager {
         this.scheduleLocationLookup(dev.deviceId, dev.publicIp);
       }
     }
-    if (!this.relayClient) return;
-    const now = Date.now();
-    if (this.peerSyncInFlight !== null || now - this.lastPeerSyncMs < this.peerSyncIntervalMs) {
+    if (!this.relayClient?.isRelayConnected()) return;
+    const now = this.nowMs();
+    if (
+      this.peerSyncInFlight !== null ||
+      this.forcedPeerSyncInFlight !== null ||
+      now - this.lastPeerSyncMs < this.peerSyncIntervalMs
+    ) {
       return;
     }
-    void this.syncRelayPeers();
+    void this.syncRelayPeers().catch(() => {});
   }
 
   private scheduleLocationLookup(deviceId: string, ip: string): void {
     if (this.closed) return;
-    void this.resolveDeviceLocation(deviceId, ip);
+    void this.resolveDeviceLocation(deviceId, ip).catch(() => {});
   }
 
   /** Resolve and persist the physical geographic location (IP geolocation) for a device's external IP. */
   async resolveDeviceLocation(deviceId: string, ipOverride?: string): Promise<string | null> {
-    if (this.closed) return null;
-    const existing = this.getDevice(deviceId);
-    if (!existing) return null;
-    const targetIp = normalizeIp(ipOverride ?? existing.publicIp);
-    if (!targetIp) return null;
-    if (existing.location && existing.locationIp === targetIp) {
-      return existing.location;
-    }
-
-    const key = `${deviceId}:${targetIp}`;
-    const inflight = this.locationLookups.get(key);
-    if (inflight) {
-      return await inflight;
-    }
-
-    const run = (async (): Promise<string | null> => {
-      try {
-        const resolved = await this.geoResolver.lookup(targetIp);
-        if (this.closed || !resolved) return resolved;
-        const latest = this.getDevice(deviceId);
-        if (!latest) return resolved;
-        if (latest.publicIp && latest.publicIp !== targetIp) {
-          return resolved;
-        }
-        const nextManifest = latest.manifest
-          ? { ...latest.manifest, public_ip: targetIp, location: resolved }
-          : undefined;
-        this.saveDevice({
-          ...latest,
-          publicIp: latest.publicIp ?? targetIp,
-          location: resolved,
-          locationIp: targetIp,
-          ...(nextManifest ? { manifest: nextManifest } : {}),
-        });
-        return resolved;
-      } catch {
-        return null;
-      }
-    })();
-    this.locationLookups.set(key, run);
     try {
-      return await run;
-    } finally {
-      if (this.locationLookups.get(key) === run) {
-        this.locationLookups.delete(key);
+      if (this.closed) return null;
+      const existing = this.getDevice(deviceId);
+      if (!existing) return null;
+      const targetIp = normalizeIp(ipOverride ?? existing.publicIp);
+      if (!targetIp) return null;
+      if (existing.location && existing.locationIp === targetIp) {
+        return existing.location;
       }
+
+      const key = `${deviceId}:${targetIp}`;
+      const inflight = this.locationLookups.get(key);
+      if (inflight) {
+        return await inflight;
+      }
+
+      const run = (async (): Promise<string | null> => {
+        try {
+          const resolved = await this.geoResolver.lookup(targetIp);
+          if (this.closed || !resolved) return resolved;
+          const latest = this.getDevice(deviceId);
+          if (!latest) return resolved;
+          if (latest.publicIp && latest.publicIp !== targetIp) {
+            return resolved;
+          }
+          const nextManifest = latest.manifest
+            ? { ...latest.manifest, public_ip: targetIp, location: resolved }
+            : undefined;
+          this.saveDevice({
+            ...latest,
+            publicIp: latest.publicIp ?? targetIp,
+            location: resolved,
+            locationIp: targetIp,
+            ...(nextManifest ? { manifest: nextManifest } : {}),
+          });
+          return resolved;
+        } catch {
+          return null;
+        }
+      })();
+      this.locationLookups.set(key, run);
+      try {
+        return await run;
+      } finally {
+        if (this.locationLookups.get(key) === run) {
+          this.locationLookups.delete(key);
+        }
+      }
+    } catch {
+      return null;
     }
   }
 
-  /** Fetch `/v1/peers` from `neo-relayd` and enrich persisted Device Twins with observed external IPs and locations. */
+  /** Fetch `/v1/peers` from `neo-relayd`, reconcile live peer liveness/discovery, and enrich external IPs & locations. */
   async syncRelayPeers(opts: { force?: boolean } = {}): Promise<number> {
-    if (this.closed) return 0;
-    const client = this.relayClient;
-    const cfg = this.config;
-    if (!client || !cfg || !cfg.enabled) return 0;
-    const now = Date.now();
-    if (!opts.force && this.peerSyncInFlight !== null) {
-      return await this.peerSyncInFlight;
-    }
-    if (!opts.force && now - this.lastPeerSyncMs < this.peerSyncIntervalMs) {
-      return 0;
-    }
+    try {
+      if (this.closed) return 0;
+      const client = this.relayClient;
+      const cfg = this.config;
+      if (!client || !cfg || !cfg.enabled) return 0;
+      const now = this.nowMs();
+      if (opts.force) {
+        if (this.forcedPeerSyncInFlight !== null) {
+          return await this.forcedPeerSyncInFlight;
+        }
+      } else {
+        if (this.forcedPeerSyncInFlight !== null) {
+          return await this.forcedPeerSyncInFlight;
+        }
+        if (this.peerSyncInFlight !== null) {
+          return await this.peerSyncInFlight;
+        }
+        if (now - this.lastPeerSyncMs < this.peerSyncIntervalMs) {
+          return 0;
+        }
+      }
 
-    this.lastPeerSyncMs = now;
-    const run = (async (): Promise<number> => {
-      try {
-        const raw = await client.fetchPeers();
-        if (this.closed) return 0;
-        const peersList: RelayPeerInfo[] = Array.isArray(raw)
-          ? (raw as RelayPeerInfo[])
-          : isRecord(raw) && Array.isArray(raw.peers)
-            ? (raw.peers as RelayPeerInfo[])
-            : [];
-        let updatedCount = 0;
-        const locationJobs: Array<Promise<string | null>> = [];
-        for (let i = 0; i < peersList.length; i++) {
-          const peer = peersList[i];
-          if (!isRecord(peer)) continue;
-          const nodeId = typeof peer.node_id === "string" ? peer.node_id.trim() : "";
-          if (!nodeId || nodeId === cfg.masterNodeId) continue;
-          const existing = this.getDevice(nodeId);
-          if (!existing || existing.clusterId !== cfg.clusterId) continue;
-          const observedIp =
-            normalizeIp(peer.observed_ip) ?? extractHostFromAddr(peer.reflexive_udp);
-          if (!observedIp) continue;
-          const ipChanged = existing.publicIp !== observedIp;
-          if (ipChanged) {
-            let nextManifest: CapabilityManifest | undefined;
-            if (existing.manifest) {
-              nextManifest = { ...existing.manifest, public_ip: observedIp };
-              if (existing.locationIp && existing.locationIp !== observedIp) {
-                delete nextManifest.location;
+      this.lastPeerSyncMs = now;
+      const run = (async (): Promise<number> => {
+        try {
+          const raw = await client.fetchPeers();
+          if (this.closed || this.relayClient !== client || this.config?.clusterId !== cfg.clusterId) {
+            return 0;
+          }
+          const hasPeersList = Array.isArray(raw) || (isRecord(raw) && Array.isArray(raw.peers));
+          const peersList: RelayPeerInfo[] = Array.isArray(raw)
+            ? (raw as RelayPeerInfo[])
+            : isRecord(raw) && Array.isArray(raw.peers)
+              ? (raw.peers as RelayPeerInfo[])
+              : [];
+          const relayOnlinePeers = new Set<string>();
+          let updatedCount = 0;
+          const locationJobs: Array<Promise<string | null>> = [];
+
+          for (let i = 0; i < peersList.length; i++) {
+            const peer = peersList[i];
+            if (!isRecord(peer)) continue;
+            const nodeId = typeof peer.node_id === "string" ? peer.node_id.trim() : "";
+            if (!nodeId || nodeId === cfg.masterNodeId) continue;
+            if (typeof peer.cluster_id === "string" && peer.cluster_id && peer.cluster_id !== cfg.clusterId) {
+              continue;
+            }
+            const isRelayOnline = peer.relay_online === true;
+            if (isRelayOnline) {
+              relayOnlinePeers.add(nodeId);
+            }
+
+            const existing = this.getDevice(nodeId);
+            if (!existing) {
+              // Unknown Tier 1 OS peer online on relay: proactively probe to discover its full manifest.
+              if (isRelayOnline && peer.tier === "os") {
+                this.triggerPeerProbe(nodeId);
+              }
+              continue;
+            }
+            if (existing.clusterId !== cfg.clusterId) continue;
+
+            // Known Tier 1 twin marked offline locally while relay confirms it is online: probe to recover.
+            if (existing.tier === "os" && existing.status === "offline" && isRelayOnline) {
+              this.triggerPeerProbe(nodeId);
+            }
+
+            const observedIp =
+              normalizeIp(peer.observed_ip) ?? extractHostFromAddr(peer.reflexive_udp);
+            if (!observedIp) continue;
+            const ipChanged = existing.publicIp !== observedIp;
+            if (ipChanged) {
+              let nextManifest: CapabilityManifest | undefined;
+              if (existing.manifest) {
+                nextManifest = { ...existing.manifest, public_ip: observedIp };
+                if (existing.locationIp && existing.locationIp !== observedIp) {
+                  delete nextManifest.location;
+                }
+              }
+              const updated: DeviceTwin = {
+                ...existing,
+                publicIp: observedIp,
+                ...(nextManifest ? { manifest: nextManifest } : {}),
+              };
+              if (existing.locationIp !== observedIp) {
+                delete updated.location;
+                delete updated.locationIp;
+              }
+              this.saveDevice(updated);
+              updatedCount += 1;
+            }
+            if (ipChanged || !existing.location || existing.locationIp !== observedIp) {
+              locationJobs.push(this.resolveDeviceLocation(nodeId, observedIp));
+            }
+          }
+
+          // Reconcile stale online Tier 1 relay devices confirmed absent/offline on /v1/peers,
+          // skipping LAN-routed devices and observing the post-connect grace window to prevent mass flaps.
+          const sweepNow = this.nowMs();
+          const withinReconnectGrace =
+            this.reconnectGraceMs > 0 &&
+            this.relayConnectedAtMs > 0 &&
+            sweepNow - this.relayConnectedAtMs < this.reconnectGraceMs;
+          if (hasPeersList && client.isRelayConnected() && !withinReconnectGrace) {
+            const allDevices = this.listDevices();
+            for (let i = 0; i < allDevices.length; i++) {
+              const twin = allDevices[i]!;
+              if (
+                twin.clusterId !== cfg.clusterId ||
+                twin.tier !== "os" ||
+                twin.status !== "online" ||
+                twin.route === "lan"
+              ) {
+                continue;
+              }
+              if (relayOnlinePeers.has(twin.deviceId)) {
+                continue;
+              }
+              const lastSeen = twin.lastSeenMs ?? (twin.lastSeenAt ? Date.parse(twin.lastSeenAt) : 0);
+              if (Number.isFinite(lastSeen) && sweepNow - lastSeen > this.staleOfflineMs) {
+                this.handleTier1Disconnect(twin.deviceId, "stale heartbeat / absent from relay");
               }
             }
-            const updated: DeviceTwin = {
-              ...existing,
-              publicIp: observedIp,
-              ...(nextManifest ? { manifest: nextManifest } : {}),
-            };
-            if (existing.locationIp !== observedIp) {
-              delete updated.location;
-              delete updated.locationIp;
-            }
-            this.saveDevice(updated);
-            updatedCount += 1;
           }
-          if (ipChanged || !existing.location || existing.locationIp !== observedIp) {
-            locationJobs.push(this.resolveDeviceLocation(nodeId, observedIp));
+
+          if (locationJobs.length > 0) {
+            await Promise.allSettled(locationJobs);
           }
+          return updatedCount;
+        } catch {
+          return 0;
         }
-        if (locationJobs.length > 0) {
-          await Promise.allSettled(locationJobs);
-        }
-        return updatedCount;
-      } catch {
-        return 0;
+      })();
+      this.peerSyncInFlight = run;
+      if (opts.force) {
+        this.forcedPeerSyncInFlight = run;
       }
-    })();
-    this.peerSyncInFlight = run;
+      try {
+        return await run;
+      } finally {
+        if (this.peerSyncInFlight === run) {
+          this.peerSyncInFlight = null;
+        }
+        if (this.forcedPeerSyncInFlight === run) {
+          this.forcedPeerSyncInFlight = null;
+        }
+      }
+    } catch {
+      return 0;
+    }
+  }
+
+  private triggerPeerProbe(peerId: string): void {
+    if (this.closed) return;
+    const cfg = this.config;
+    const client = this.relayClient;
+    if (!cfg || !cfg.enabled || !client || !client.isRelayConnected()) return;
+    if (!peerId || peerId === cfg.masterNodeId) return;
+    if (this.probeInFlight.has(peerId) || this.probeInFlight.size >= MAX_CONCURRENT_PROBES) return;
+    const now = this.nowMs();
+    const nextAllowed = this.probeNextAllowedAtMs.get(peerId) ?? 0;
+    const last = this.lastProbeAtMs.get(peerId) ?? 0;
+    if (this.probeCooldownMs > 0 && (now < nextAllowed || now - last < this.probeCooldownMs)) {
+      return;
+    }
+    this.lastProbeAtMs.set(peerId, now);
+    this.probeNextAllowedAtMs.set(peerId, now + this.probeCooldownMs);
+    this.probeInFlight.add(peerId);
+    void this.sendPeerProbeDetailed(peerId)
+      .then((res) => {
+        if (this.closed || this.relayClient !== client || this.config?.clusterId !== cfg.clusterId) {
+          return;
+        }
+        if (res.ok) {
+          this.probeFailureCount.delete(peerId);
+        } else if (this.probeCooldownMs > 0) {
+          const failures = (this.probeFailureCount.get(peerId) ?? 0) + 1;
+          this.probeFailureCount.set(peerId, failures);
+          const isUnsupported =
+            typeof res.error === "string" && /unsupported RPC method/i.test(res.error);
+          const baseFailureCooldown = isUnsupported
+            ? Math.max(this.probeCooldownMs * 4, FAILED_PROBE_COOLDOWN_MS)
+            : this.probeCooldownMs * 2 ** Math.min(failures, 4);
+          const maxFailureCooldown = Math.max(this.probeCooldownMs * 8, FAILED_PROBE_COOLDOWN_MS * 2);
+          const cooldownMs = Math.min(maxFailureCooldown, baseFailureCooldown);
+          this.probeNextAllowedAtMs.set(peerId, this.nowMs() + cooldownMs);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.probeInFlight.delete(peerId);
+      });
+  }
+
+  private async sendPeerProbeDetailed(
+    peerId: string,
+    timeoutMs = 8_000,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const cfg = this.config;
+    const client = this.relayClient;
+    if (this.closed || !cfg || !cfg.enabled || !client || !client.isRelayConnected()) {
+      return { ok: false, error: "Relay client is not connected" };
+    }
+    const reqId = generateId("probe");
+    const msg: DeviceMessage = {
+      v: 1,
+      kind: "rpc_req",
+      req_id: reqId,
+      cluster_id: cfg.clusterId,
+      device_id: cfg.masterNodeId,
+      ts_ms: this.nowMs(),
+      body: {
+        method: "probe",
+        params: {},
+        timeout_ms: timeoutMs,
+      },
+    };
+    const encrypted = sealDeviceMessage(msg, cfg.e2eKey, cfg.masterNodeId, peerId);
+    const waiter = this.registerWaiter(
+      this.pendingTier1Rpcs,
+      reqId,
+      peerId,
+      peerId,
+      timeoutMs,
+    );
+    waiter.catch(() => {});
+    let sent = false;
     try {
-      return await run;
-    } finally {
-      if (this.peerSyncInFlight === run) {
-        this.peerSyncInFlight = null;
+      sent = client.sendData(peerId, encrypted);
+    } catch (error) {
+      this.cancelWaiter(this.pendingTier1Rpcs, reqId);
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    if (!sent) {
+      this.cancelWaiter(this.pendingTier1Rpcs, reqId);
+      return { ok: false, error: "Failed to send relay probe frame" };
+    }
+    try {
+      const respBody = (await waiter) as Record<string, unknown>;
+      if (this.closed) return { ok: false, error: "DeviceManager closed" };
+      if (isRecord(respBody) && respBody.ok === true && isRecord(respBody.result)) {
+        this.ingestManifestBody(peerId, peerId, respBody.result);
+        return { ok: true };
       }
+      if (isRecord(respBody) && respBody.ok === true) {
+        return { ok: true };
+      }
+      if (isRecord(respBody) && respBody.ok === false) {
+        const errMsg =
+          typeof respBody.error === "string" && respBody.error.length > 0
+            ? respBody.error
+            : "Probe failed";
+        return { ok: false, error: errMsg };
+      }
+      return { ok: false, error: "Invalid probe response" };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   }
 
@@ -1587,38 +1871,43 @@ export class DeviceManager {
   }
 
   private async syncDesiredSandbox(deviceId: string): Promise<void> {
-    if (this.closed || this.syncingSandboxDevices.has(deviceId)) {
-      return;
-    }
-    const twin = this.getDevice(deviceId);
-    if (
-      !twin ||
-      twin.tier !== "os" ||
-      twin.status !== "online" ||
-      !twin.desiredSandboxLevel ||
-      twin.sandboxLevel === twin.desiredSandboxLevel ||
-      twin.manifest?.sandbox?.locked === true ||
-      twin.sandboxSyncState !== "pending"
-    ) {
-      return;
-    }
-
-    const desiredLevel = twin.desiredSandboxLevel;
-    const rawWorkspaces = twin.desiredState?.sandboxWorkspaces;
-    const workspaces =
-      Array.isArray(rawWorkspaces) && rawWorkspaces.every((w): w is string => typeof w === "string")
-        ? rawWorkspaces
-        : undefined;
-
-    this.syncingSandboxDevices.add(deviceId);
     try {
-      await this.setDeviceSandboxLevel(deviceId, desiredLevel, {
-        ...(workspaces && workspaces.length > 0 ? { workspaces } : {}),
-      });
+      if (this.closed || this.syncingSandboxDevices.has(deviceId)) {
+        return;
+      }
+      const twin = this.getDevice(deviceId);
+      if (
+        !twin ||
+        twin.tier !== "os" ||
+        twin.status !== "online" ||
+        !twin.desiredSandboxLevel ||
+        twin.sandboxLevel === twin.desiredSandboxLevel ||
+        twin.manifest?.sandbox?.locked === true ||
+        twin.sandboxSyncState === "locked" ||
+        twin.sandboxSyncState === "unsupported"
+      ) {
+        return;
+      }
+
+      const desiredLevel = twin.desiredSandboxLevel;
+      const rawWorkspaces = twin.desiredState?.sandboxWorkspaces;
+      const workspaces =
+        Array.isArray(rawWorkspaces) && rawWorkspaces.every((w): w is string => typeof w === "string")
+          ? rawWorkspaces
+          : undefined;
+
+      this.syncingSandboxDevices.add(deviceId);
+      try {
+        await this.setDeviceSandboxLevel(deviceId, desiredLevel, {
+          ...(workspaces && workspaces.length > 0 ? { workspaces } : {}),
+        });
+      } catch {
+        // Best-effort background sync; twin stays pending for the next reconnect.
+      } finally {
+        this.syncingSandboxDevices.delete(deviceId);
+      }
     } catch {
-      // Best-effort background sync; twin stays pending for the next reconnect.
-    } finally {
-      this.syncingSandboxDevices.delete(deviceId);
+      // Best-effort background sync.
     }
   }
 
@@ -1642,13 +1931,21 @@ export class DeviceManager {
     if (!twin) {
       throw new Error(`Unknown device: ${deviceId}`);
     }
+    let nextReported = twin.reportedState;
+    if (status === "unreachable_via_relay") {
+      nextReported = this.withPreUnreachableStatus(twin.reportedState, twin.status);
+    } else if (PRE_UNREACHABLE_STATUS_KEY in twin.reportedState) {
+      const { [PRE_UNREACHABLE_STATUS_KEY]: _drop, ...rest } = twin.reportedState;
+      nextReported = rest;
+    }
     const next = this.saveDevice({
       ...twin,
       status,
+      reportedState: nextReported,
       ...(status === "online" ? { alertSuppressed: false } : {}),
     });
     if (status === "online" && next.tier === "mcu" && next.pendingQueue.length > 0) {
-      void this.flushPendingQueue(deviceId);
+      void this.flushPendingQueue(deviceId).catch(() => {});
     }
     return next;
   }
@@ -1660,6 +1957,9 @@ export class DeviceManager {
       return false;
     }
     this.store.delete(`${DEVICE_KEY_PREFIX}${deviceId}`);
+    this.lastProbeAtMs.delete(deviceId);
+    this.probeNextAllowedAtMs.delete(deviceId);
+    this.probeFailureCount.delete(deviceId);
     this.mcpProxy.removeDevice(deviceId);
     this.fileTransfer.failForPeer(deviceId, `Device ${deviceId} removed`);
     this.rejectWaitersForTransport(deviceId, `Device ${deviceId} removed`);
@@ -1668,20 +1968,32 @@ export class DeviceManager {
       const all = this.listDevices();
       for (let i = 0; i < all.length; i++) {
         const mcu = all[i]!;
-        if (mcu.tier !== "mcu" || mcu.relayNodeId !== deviceId) continue;
+        if (
+          mcu.tier !== "mcu" ||
+          mcu.clusterId !== existing.clusterId ||
+          mcu.relayNodeId !== deviceId
+        ) {
+          continue;
+        }
         const backupId = this.findOnlineBackupRelay(mcu, deviceId);
         if (backupId !== null) {
+          const { restoredStatus, nextReportedState } =
+            mcu.status === "unreachable_via_relay"
+              ? this.consumePreUnreachableStatus(mcu.reportedState)
+              : { restoredStatus: mcu.status, nextReportedState: mcu.reportedState };
           this.saveDevice({
             ...mcu,
             relayNodeId: backupId,
-            status: mcu.status === "unreachable_via_relay" ? "online" : mcu.status,
+            status: restoredStatus,
             alertSuppressed: false,
+            reportedState: nextReportedState,
           });
         } else {
           this.saveDevice({
             ...mcu,
             status: "unreachable_via_relay",
             alertSuppressed: true,
+            reportedState: this.withPreUnreachableStatus(mcu.reportedState, mcu.status),
           });
         }
       }
@@ -1704,7 +2016,14 @@ export class DeviceManager {
       };
     }
 
-    if (twin.status === "offline" || twin.status === "unreachable_via_relay") {
+    const canLanReach = twin.tier === "os" && twin.route === "lan" && Boolean(twin.lanUrl);
+    const canRelayReach = Boolean(this.relayClient?.isRelayConnected());
+    const canProbeOfflineOs =
+      twin.tier === "os" &&
+      twin.status === "offline" &&
+      (canRelayReach || canLanReach);
+
+    if (!canProbeOfflineOs && (twin.status === "offline" || twin.status === "unreachable_via_relay")) {
       return {
         ok: false,
         deviceId,
@@ -1716,9 +2035,109 @@ export class DeviceManager {
     }
 
     if (twin.tier === "os") {
-      const canProbe =
-        (twin.route === "lan" && Boolean(twin.lanUrl)) ||
-        Boolean(this.relayClient?.isRelayConnected());
+      if (canProbeOfflineOs) {
+        let lanError: string | undefined;
+        if (canLanReach && twin.lanUrl) {
+          const cfg = this.config;
+          if (cfg && cfg.enabled) {
+            const reqId = generateId("ping");
+            const lanMsg: DeviceMessage = {
+              v: 1,
+              kind: "rpc_req",
+              req_id: reqId,
+              cluster_id: cfg.clusterId,
+              device_id: cfg.masterNodeId,
+              ts_ms: this.nowMs(),
+              body: {
+                method: "fs_list",
+                params: {},
+                timeout_ms: 5_000,
+              },
+            };
+            try {
+              const res = await (this.fetchFn ?? fetch)(`${twin.lanUrl.replace(/\/+$/, "")}/rpc`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify(lanMsg),
+                signal: AbortSignal.timeout(5_000),
+              });
+              if (res.ok) {
+                const respBody = (await res.json()) as Record<string, unknown>;
+                const parsed = this.interpretRpcResponse(twin.deviceId, "fs_list", reqId, respBody);
+                if (parsed.status === "ok") {
+                  const latencyMs = Date.now() - startedAt;
+                  const latest = this.getDevice(deviceId) ?? twin;
+                  const now = this.nowMs();
+                  this.saveDevice({
+                    ...latest,
+                    status: "online",
+                    alertSuppressed: false,
+                    lastSeenAt: new Date(now).toISOString(),
+                    lastSeenMs: now,
+                  });
+                  this.restoreChildMcusForParent(latest.deviceId, latest.clusterId);
+                  return {
+                    ok: true,
+                    deviceId,
+                    latencyMs,
+                    status: "online",
+                    route: latest.route,
+                  };
+                }
+                lanError = parsed.status === "rejected" ? parsed.error : "LAN ping failed";
+              } else {
+                await res.body?.cancel().catch(() => {});
+                lanError = `LAN ping failed with HTTP ${res.status}`;
+              }
+            } catch (error) {
+              lanError = error instanceof Error ? error.message : String(error);
+            }
+          }
+          if (!canRelayReach) {
+            const latest = this.getDevice(deviceId) ?? twin;
+            return {
+              ok: false,
+              deviceId,
+              latencyMs: Date.now() - startedAt,
+              status: latest.status,
+              route: latest.route,
+              error: lanError ?? `Device ${deviceId} is offline`,
+            };
+          }
+        }
+
+        const probeRes = await this.sendPeerProbeDetailed(twin.deviceId, 5_000);
+        const latencyMs = Date.now() - startedAt;
+        const latest = this.getDevice(deviceId) ?? twin;
+        if (probeRes.ok) {
+          const now = this.nowMs();
+          this.saveDevice({
+            ...latest,
+            status: "online",
+            alertSuppressed: false,
+            lastSeenAt: new Date(now).toISOString(),
+            lastSeenMs: now,
+          });
+          this.restoreChildMcusForParent(latest.deviceId, latest.clusterId);
+          return {
+            ok: true,
+            deviceId,
+            latencyMs,
+            status: "online",
+            route: latest.route,
+          };
+        }
+        return {
+          ok: false,
+          deviceId,
+          latencyMs,
+          status: latest.status,
+          route: latest.route,
+          error: probeRes.error ?? lanError ?? `Device ${deviceId} is offline`,
+        };
+      }
+
+      const canProbe = canLanReach || canRelayReach;
       if (!canProbe) {
         return {
           ok: false,
@@ -1737,13 +2156,18 @@ export class DeviceManager {
       const latencyMs = Date.now() - startedAt;
       const latest = this.getDevice(deviceId) ?? twin;
       if (res.status === "ok") {
+        const wasOffline = latest.status !== "online";
+        const now = this.nowMs();
         this.saveDevice({
           ...latest,
           status: "online",
           alertSuppressed: false,
-          lastSeenAt: nowIso(),
-          lastSeenMs: Date.now(),
+          lastSeenAt: new Date(now).toISOString(),
+          lastSeenMs: now,
         });
+        if (wasOffline) {
+          this.restoreChildMcusForParent(latest.deviceId, latest.clusterId);
+        }
         return {
           ok: true,
           deviceId,
@@ -2759,19 +3183,39 @@ export class DeviceManager {
     };
 
     if (twin.route === "lan" && twin.lanUrl) {
+      const downgradeToRelay = () => {
+        const latest = this.getDevice(twin.deviceId);
+        if (latest && latest.route === "lan") {
+          this.saveDevice({ ...latest, route: "relay" });
+        }
+      };
       try {
         const res = await (this.fetchFn ?? fetch)(`${twin.lanUrl.replace(/\/+$/, "")}/rpc`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(msg),
+          signal: AbortSignal.timeout(Math.max(1, Math.min(timeoutMs, 5_000))),
         });
         if (res.ok) {
           const respBody = (await res.json()) as Record<string, unknown>;
+          const latest = this.getDevice(twin.deviceId);
+          if (latest && latest.clusterId === cfg.clusterId) {
+            const now = this.nowMs();
+            this.saveDevice({
+              ...latest,
+              status: "online",
+              alertSuppressed: false,
+              lastSeenAt: new Date(now).toISOString(),
+              lastSeenMs: now,
+            });
+          }
           return this.interpretRpcResponse(twin.deviceId, request.action, reqId, respBody);
         }
+        await res.body?.cancel().catch(() => {});
+        downgradeToRelay();
       } catch {
         // Dynamic route fallback to relay when LAN fails.
-        this.saveDevice({ ...twin, route: "relay" });
+        downgradeToRelay();
       }
     }
 
@@ -2793,8 +3237,20 @@ export class DeviceManager {
       twin.deviceId,
       timeoutMs,
     );
+    waiter.catch(() => {});
 
-    const sent = client.sendData(twin.deviceId, encrypted);
+    let sent = false;
+    try {
+      sent = client.sendData(twin.deviceId, encrypted);
+    } catch (error) {
+      this.cancelWaiter(this.pendingTier1Rpcs, reqId);
+      return {
+        status: "rejected",
+        deviceId: twin.deviceId,
+        action: request.action,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
     if (!sent) {
       this.cancelWaiter(this.pendingTier1Rpcs, reqId);
       return {
@@ -2886,6 +3342,7 @@ export class DeviceManager {
         ...twin,
         status: "unreachable_via_relay",
         alertSuppressed: true,
+        reportedState: this.withPreUnreachableStatus(twin.reportedState, twin.status),
       });
       return {
         status: "rejected",
@@ -2975,8 +3432,20 @@ export class DeviceManager {
       relayNodeId,
       timeoutMs,
     );
+    waiter.catch(() => {});
 
-    const sent = client.sendData(relayNodeId, encrypted);
+    let sent = false;
+    try {
+      sent = client.sendData(relayNodeId, encrypted);
+    } catch (error) {
+      this.cancelWaiter(this.pendingMcuRpcs, waiterKey);
+      return {
+        status: "rejected",
+        deviceId: twin.deviceId,
+        action,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
     if (!sent) {
       this.cancelWaiter(this.pendingMcuRpcs, waiterKey);
       return {
@@ -3017,40 +3486,46 @@ export class DeviceManager {
 
   /** Flush queued Deep Sleep commands for a woken Tier 2 MCU in monotonic `seq_id` order. */
   async flushPendingQueue(deviceId: string): Promise<DeviceInvokeResult[]> {
-    const cfg = this.requireConfig();
-    const twin = this.getDevice(deviceId);
-    if (!twin || twin.tier !== "mcu" || twin.pendingQueue.length === 0) {
-      return [];
-    }
-    const relayNodeId = this.resolveOnlineRelayForMcu(twin);
-    if (!relayNodeId) {
-      return [];
-    }
-
-    const queue = [...twin.pendingQueue].sort((a, b) => a.seqId - b.seqId);
-    const results: DeviceInvokeResult[] = [];
-    for (let i = 0; i < queue.length; i++) {
-      const cmd = queue[i]!;
-      if (cmd.seqId <= twin.lastAckedSeqId) {
-        // Idempotent skip for already acknowledged seq_id.
-        this.removeQueuedSeqId(deviceId, cmd.seqId);
-        continue;
+    try {
+      if (this.closed || !this.config) return [];
+      const cfg = this.config;
+      const twin = this.getDevice(deviceId);
+      if (!twin || twin.tier !== "mcu" || twin.pendingQueue.length === 0) {
+        return [];
       }
-      const bumped = this.bumpQueueAttempt(deviceId, cmd.seqId);
-      const latestTwin = bumped ?? twin;
-      const res = await this.sendMcuEnvelopeAndWait(
-        cfg,
-        latestTwin,
-        relayNodeId,
-        cmd.seqId,
-        cmd.action,
-        cmd.params,
-        cmd.reqId,
-        DEFAULT_RPC_TIMEOUT_MS,
-      );
-      results.push(res);
+      const relayNodeId = this.resolveOnlineRelayForMcu(twin);
+      if (!relayNodeId) {
+        return [];
+      }
+
+      const queue = [...twin.pendingQueue].sort((a, b) => a.seqId - b.seqId);
+      const results: DeviceInvokeResult[] = [];
+      for (let i = 0; i < queue.length; i++) {
+        if (this.closed) break;
+        const cmd = queue[i]!;
+        if (cmd.seqId <= twin.lastAckedSeqId) {
+          // Idempotent skip for already acknowledged seq_id.
+          this.removeQueuedSeqId(deviceId, cmd.seqId);
+          continue;
+        }
+        const bumped = this.bumpQueueAttempt(deviceId, cmd.seqId);
+        const latestTwin = bumped ?? twin;
+        const res = await this.sendMcuEnvelopeAndWait(
+          cfg,
+          latestTwin,
+          relayNodeId,
+          cmd.seqId,
+          cmd.action,
+          cmd.params,
+          cmd.reqId,
+          DEFAULT_RPC_TIMEOUT_MS,
+        );
+        results.push(res);
+      }
+      return results;
+    } catch {
+      return [];
     }
-    return results;
   }
 
   private bumpQueueAttempt(deviceId: string, seqId: number): DeviceTwin | null {
@@ -3074,18 +3549,57 @@ export class DeviceManager {
   private resolveOnlineRelayForMcu(twin: DeviceTwin): string | null {
     if (twin.relayNodeId) {
       const primary = this.getDevice(twin.relayNodeId);
-      if (primary && primary.tier === "os" && primary.status === "online") {
+      if (
+        primary &&
+        primary.clusterId === twin.clusterId &&
+        primary.tier === "os" &&
+        primary.status === "online"
+      ) {
         return primary.deviceId;
       }
     }
     const backups = twin.backupRelayNodeIds ?? [];
     for (let i = 0; i < backups.length; i++) {
       const candidate = this.getDevice(backups[i]!);
-      if (candidate && candidate.tier === "os" && candidate.status === "online") {
+      if (
+        candidate &&
+        candidate.clusterId === twin.clusterId &&
+        candidate.tier === "os" &&
+        candidate.status === "online"
+      ) {
         return candidate.deviceId;
       }
     }
     return null;
+  }
+
+  private withPreUnreachableStatus(
+    reportedState: Record<string, unknown>,
+    currentStatus: DeviceStatus,
+  ): Record<string, unknown> {
+    if (currentStatus === "unreachable_via_relay") {
+      return reportedState;
+    }
+    if (currentStatus === "sleeping") {
+      return { ...reportedState, [PRE_UNREACHABLE_STATUS_KEY]: "sleeping" };
+    }
+    if (PRE_UNREACHABLE_STATUS_KEY in reportedState) {
+      const { [PRE_UNREACHABLE_STATUS_KEY]: _drop, ...rest } = reportedState;
+      return rest;
+    }
+    return reportedState;
+  }
+
+  private consumePreUnreachableStatus(
+    reportedState: Record<string, unknown>,
+  ): { restoredStatus: "online" | "sleeping"; nextReportedState: Record<string, unknown> } {
+    const raw = reportedState[PRE_UNREACHABLE_STATUS_KEY];
+    const restoredStatus: "online" | "sleeping" = raw === "sleeping" ? "sleeping" : "online";
+    if (PRE_UNREACHABLE_STATUS_KEY in reportedState) {
+      const { [PRE_UNREACHABLE_STATUS_KEY]: _drop, ...rest } = reportedState;
+      return { restoredStatus, nextReportedState: rest };
+    }
+    return { restoredStatus, nextReportedState: reportedState };
   }
 
   /**
@@ -3094,7 +3608,10 @@ export class DeviceManager {
    * - For every child Tier 2 MCU using it: fails over to an online backup Tier 1 relay if available,
    *   otherwise marks the child MCU `unreachable_via_relay` with `alertSuppressed: true`.
    */
-  handleTier1Disconnect(tier1DeviceId: string): {
+  handleTier1Disconnect(
+    tier1DeviceId: string,
+    reason?: string,
+  ): {
     failedOver: string[];
     unreachable: string[];
   } {
@@ -3102,26 +3619,39 @@ export class DeviceManager {
     const unreachable: string[] = [];
 
     const parent = this.getDevice(tier1DeviceId);
+    const parentClusterId = parent?.clusterId ?? this.config?.clusterId;
     if (parent && parent.tier === "os" && parent.status !== "offline") {
       this.saveDevice({ ...parent, status: "offline" });
     }
 
-    this.fileTransfer.failForPeer(tier1DeviceId, `Peer ${tier1DeviceId} disconnected`);
-    this.rejectWaitersForTransport(tier1DeviceId, `Peer ${tier1DeviceId} disconnected`);
+    const disconnectReason = reason
+      ? `Peer ${tier1DeviceId} disconnected (${reason})`
+      : `Peer ${tier1DeviceId} disconnected`;
+    this.fileTransfer.failForPeer(tier1DeviceId, disconnectReason);
+    this.rejectWaitersForTransport(tier1DeviceId, disconnectReason);
 
     const all = this.listDevices();
     for (let i = 0; i < all.length; i++) {
       const mcu = all[i]!;
-      if (mcu.tier !== "mcu" || mcu.relayNodeId !== tier1DeviceId) {
+      if (
+        mcu.tier !== "mcu" ||
+        mcu.relayNodeId !== tier1DeviceId ||
+        (parentClusterId && mcu.clusterId !== parentClusterId)
+      ) {
         continue;
       }
       const backupId = this.findOnlineBackupRelay(mcu, tier1DeviceId);
       if (backupId !== null) {
+        const { restoredStatus, nextReportedState } =
+          mcu.status === "unreachable_via_relay"
+            ? this.consumePreUnreachableStatus(mcu.reportedState)
+            : { restoredStatus: mcu.status, nextReportedState: mcu.reportedState };
         this.saveDevice({
           ...mcu,
           relayNodeId: backupId,
-          status: mcu.status === "unreachable_via_relay" ? "online" : mcu.status,
+          status: restoredStatus,
           alertSuppressed: false,
+          reportedState: nextReportedState,
         });
         failedOver.push(mcu.deviceId);
       } else {
@@ -3129,6 +3659,7 @@ export class DeviceManager {
           ...mcu,
           status: "unreachable_via_relay",
           alertSuppressed: true,
+          reportedState: this.withPreUnreachableStatus(mcu.reportedState, mcu.status),
         });
         unreachable.push(mcu.deviceId);
       }
@@ -3137,13 +3668,51 @@ export class DeviceManager {
     return { failedOver, unreachable };
   }
 
+  private restoreChildMcusForParent(tier1DeviceId: string, clusterId?: string): void {
+    const resolvedClusterId =
+      clusterId ?? this.getDevice(tier1DeviceId)?.clusterId ?? this.config?.clusterId;
+    const all = this.listDevices();
+    for (let i = 0; i < all.length; i++) {
+      const mcu = all[i]!;
+      if (mcu.tier !== "mcu" || mcu.status !== "unreachable_via_relay") {
+        continue;
+      }
+      if (resolvedClusterId && mcu.clusterId !== resolvedClusterId) {
+        continue;
+      }
+      const matchesPrimary = mcu.relayNodeId === tier1DeviceId;
+      const matchesBackup = (mcu.backupRelayNodeIds ?? []).includes(tier1DeviceId);
+      if (!matchesPrimary && !matchesBackup) {
+        continue;
+      }
+      const { restoredStatus, nextReportedState } = this.consumePreUnreachableStatus(
+        mcu.reportedState,
+      );
+      const restored = this.saveDevice({
+        ...mcu,
+        relayNodeId: tier1DeviceId,
+        status: restoredStatus,
+        alertSuppressed: false,
+        reportedState: nextReportedState,
+      });
+      if (restoredStatus === "online" && restored.pendingQueue.length > 0) {
+        void this.flushPendingQueue(restored.deviceId).catch(() => {});
+      }
+    }
+  }
+
   private findOnlineBackupRelay(mcu: DeviceTwin, excludeId: string): string | null {
     const backups = mcu.backupRelayNodeIds ?? [];
     for (let i = 0; i < backups.length; i++) {
       const id = backups[i]!;
       if (id === excludeId) continue;
       const candidate = this.getDevice(id);
-      if (candidate && candidate.tier === "os" && candidate.status === "online") {
+      if (
+        candidate &&
+        candidate.clusterId === mcu.clusterId &&
+        candidate.tier === "os" &&
+        candidate.status === "online"
+      ) {
         return candidate.deviceId;
       }
     }
@@ -3174,6 +3743,98 @@ export class DeviceManager {
     this.handleDeviceMessage(frame.src, msg);
   }
 
+  private ingestManifestBody(
+    srcNodeId: string,
+    msgDeviceId: string,
+    body: Record<string, unknown>,
+  ): DeviceTwin {
+    const enrollId = typeof body.enroll_id === "string" ? body.enroll_id.trim() : "";
+    const agentVersion = normalizeVersion(body.agent_version ?? body.version ?? body.fw);
+    const reportedPublicIp =
+      normalizeIp(body.public_ip ?? body.observed_ip) ??
+      (enrollId ? normalizeIp(this.enrollment.getLastClaimedIp(enrollId)) : undefined);
+    const reportedLocation = normalizeLocation(body.location);
+    const reportedMcpSummary = isRecord(body.mcp_summary)
+      ? normalizeMcpSummary(body.mcp_summary)
+      : undefined;
+    const manifest: CapabilityManifest = {
+      device_id: typeof body.device_id === "string" ? body.device_id : msgDeviceId || srcNodeId,
+      tier: body.tier === "mcu" ? "mcu" : "os",
+      ...(agentVersion !== undefined ? { version: agentVersion, agent_version: agentVersion } : {}),
+      ...(typeof body.os === "string" ? { os: body.os } : {}),
+      ...(typeof body.arch === "string" ? { arch: body.arch } : {}),
+      ...(typeof body.hostname === "string" ? { hostname: body.hostname } : {}),
+      ...(reportedPublicIp !== undefined ? { public_ip: reportedPublicIp } : {}),
+      ...(reportedLocation !== undefined ? { location: reportedLocation } : {}),
+      ...(typeof body.cpus === "number" ? { cpus: body.cpus } : {}),
+      ...(typeof body.ram_mb === "number" ? { ram_mb: body.ram_mb } : {}),
+      ...(Array.isArray(body.capabilities)
+        ? { capabilities: body.capabilities.filter((c): c is string => typeof c === "string") }
+        : {}),
+      ...(Array.isArray(body.actions) ? { actions: body.actions as CapabilityManifest["actions"] } : {}),
+      ...(isRecord(body.sandbox) ? { sandbox: normalizeSandboxSummary(body.sandbox) } : {}),
+      ...(reportedMcpSummary !== undefined ? { mcp_summary: reportedMcpSummary } : {}),
+      ...(isRecord(body.relay_config)
+        ? { relay_config: body.relay_config as CapabilityManifest["relay_config"] }
+        : {}),
+    };
+    const routeHint = this.relayClient?.getPeerRouteHint(manifest.device_id);
+    let twin = this.upsertDeviceManifest(manifest, {
+      status: "online",
+      ...(agentVersion !== undefined ? { agentVersion } : {}),
+      ...(reportedPublicIp !== undefined ? { publicIp: reportedPublicIp } : {}),
+      ...(reportedLocation !== undefined ? { location: reportedLocation } : {}),
+      ...(routeHint ? { route: routeHint } : {}),
+    });
+    const fingerprint =
+      typeof body.fingerprint === "string" && body.fingerprint.trim().length > 0
+        ? body.fingerprint.trim()
+        : undefined;
+    if (fingerprint || agentVersion) {
+      twin = this.saveDevice({
+        ...twin,
+        reportedState: {
+          ...twin.reportedState,
+          ...(fingerprint ? { fingerprint } : {}),
+          ...(agentVersion ? { version: agentVersion } : {}),
+        },
+      });
+    }
+    if (enrollId) {
+      const completed = this.enrollment.markEnrollmentCompleted(enrollId, manifest.device_id, fingerprint);
+      if (completed?.requestedCustomName) {
+        const latest = this.getDevice(manifest.device_id) ?? twin;
+        if (!latest.customName) {
+          const idx = completed.enrolledDeviceIds.indexOf(manifest.device_id);
+          const baseName = completed.requestedCustomName;
+          const suffix = completed.maxUses > 1 && idx > 0 ? ` #${idx + 1}` : "";
+          const assignedName =
+            suffix && Array.from(baseName).length + suffix.length <= 64
+              ? `${baseName}${suffix}`
+              : baseName;
+          this.saveDevice({ ...latest, customName: assignedName });
+        }
+      }
+    }
+    if (twin.tier === "os" && twin.status === "online") {
+      this.restoreChildMcusForParent(twin.deviceId, twin.clusterId);
+    }
+    if (
+      twin.tier === "os" &&
+      twin.status === "online" &&
+      twin.desiredSandboxLevel &&
+      twin.sandboxLevel !== twin.desiredSandboxLevel &&
+      twin.manifest?.sandbox?.locked !== true &&
+      twin.sandboxSyncState === "pending"
+    ) {
+      void this.syncDesiredSandbox(twin.deviceId).catch(() => {});
+    }
+    if (manifest.tier === "os" && !twin.publicIp && this.relayClient?.isRelayConnected()) {
+      void this.syncRelayPeers({ force: true }).catch(() => {});
+    }
+    return twin;
+  }
+
   /** Process a decrypted & cluster-verified `DeviceMessage`. */
   handleDeviceMessage(srcNodeId: string, msg: DeviceMessage): void {
     const cfg = this.requireConfig();
@@ -3183,88 +3844,7 @@ export class DeviceManager {
 
     switch (msg.kind) {
       case "manifest": {
-        const body = msg.body;
-        const enrollId = typeof body.enroll_id === "string" ? body.enroll_id.trim() : "";
-        const agentVersion = normalizeVersion(body.agent_version ?? body.version ?? body.fw);
-        const reportedPublicIp =
-          normalizeIp(body.public_ip ?? body.observed_ip) ??
-          (enrollId ? normalizeIp(this.enrollment.getLastClaimedIp(enrollId)) : undefined);
-        const reportedLocation = normalizeLocation(body.location);
-        const reportedMcpSummary = isRecord(body.mcp_summary)
-          ? normalizeMcpSummary(body.mcp_summary)
-          : undefined;
-        const manifest: CapabilityManifest = {
-          device_id: typeof body.device_id === "string" ? body.device_id : msg.device_id || srcNodeId,
-          tier: body.tier === "mcu" ? "mcu" : "os",
-          ...(agentVersion !== undefined ? { version: agentVersion, agent_version: agentVersion } : {}),
-          ...(typeof body.os === "string" ? { os: body.os } : {}),
-          ...(typeof body.arch === "string" ? { arch: body.arch } : {}),
-          ...(typeof body.hostname === "string" ? { hostname: body.hostname } : {}),
-          ...(reportedPublicIp !== undefined ? { public_ip: reportedPublicIp } : {}),
-          ...(reportedLocation !== undefined ? { location: reportedLocation } : {}),
-          ...(typeof body.cpus === "number" ? { cpus: body.cpus } : {}),
-          ...(typeof body.ram_mb === "number" ? { ram_mb: body.ram_mb } : {}),
-          ...(Array.isArray(body.capabilities)
-            ? { capabilities: body.capabilities.filter((c): c is string => typeof c === "string") }
-            : {}),
-          ...(Array.isArray(body.actions) ? { actions: body.actions as CapabilityManifest["actions"] } : {}),
-          ...(isRecord(body.sandbox) ? { sandbox: normalizeSandboxSummary(body.sandbox) } : {}),
-          ...(reportedMcpSummary !== undefined ? { mcp_summary: reportedMcpSummary } : {}),
-          ...(isRecord(body.relay_config)
-            ? { relay_config: body.relay_config as CapabilityManifest["relay_config"] }
-            : {}),
-        };
-        const routeHint = this.relayClient?.getPeerRouteHint(manifest.device_id);
-        let twin = this.upsertDeviceManifest(manifest, {
-          status: "online",
-          ...(agentVersion !== undefined ? { agentVersion } : {}),
-          ...(reportedPublicIp !== undefined ? { publicIp: reportedPublicIp } : {}),
-          ...(reportedLocation !== undefined ? { location: reportedLocation } : {}),
-          ...(routeHint ? { route: routeHint } : {}),
-        });
-        const fingerprint =
-          typeof body.fingerprint === "string" && body.fingerprint.trim().length > 0
-            ? body.fingerprint.trim()
-            : undefined;
-        if (fingerprint || agentVersion) {
-          twin = this.saveDevice({
-            ...twin,
-            reportedState: {
-              ...twin.reportedState,
-              ...(fingerprint ? { fingerprint } : {}),
-              ...(agentVersion ? { version: agentVersion } : {}),
-            },
-          });
-        }
-        if (enrollId) {
-          const completed = this.enrollment.markEnrollmentCompleted(enrollId, manifest.device_id, fingerprint);
-          if (completed?.requestedCustomName) {
-            const latest = this.getDevice(manifest.device_id) ?? twin;
-            if (!latest.customName) {
-              const idx = completed.enrolledDeviceIds.indexOf(manifest.device_id);
-              const baseName = completed.requestedCustomName;
-              const suffix = completed.maxUses > 1 && idx > 0 ? ` #${idx + 1}` : "";
-              const assignedName =
-                suffix && Array.from(baseName).length + suffix.length <= 64
-                  ? `${baseName}${suffix}`
-                  : baseName;
-              this.saveDevice({ ...latest, customName: assignedName });
-            }
-          }
-        }
-        if (
-          twin.tier === "os" &&
-          twin.status === "online" &&
-          twin.desiredSandboxLevel &&
-          twin.sandboxLevel !== twin.desiredSandboxLevel &&
-          twin.manifest?.sandbox?.locked !== true &&
-          twin.sandboxSyncState === "pending"
-        ) {
-          void this.syncDesiredSandbox(twin.deviceId);
-        }
-        if (manifest.tier === "os" && !twin.publicIp && this.relayClient?.isRelayConnected()) {
-          void this.syncRelayPeers({ force: true });
-        }
+        this.ingestManifestBody(srcNodeId, msg.device_id, msg.body);
         break;
       }
       case "enroll_register": {
@@ -3275,71 +3855,113 @@ export class DeviceManager {
           req_id: msg.req_id,
           cluster_id: cfg.clusterId,
           device_id: cfg.masterNodeId,
-          ts_ms: Date.now(),
+          ts_ms: this.nowMs(),
           body: ackBody,
         };
         const client = this.relayClient;
         if (client && client.isRelayConnected()) {
           const encrypted = sealDeviceMessage(ackMsg, cfg.e2eKey, cfg.masterNodeId, srcNodeId);
-          client.sendData(srcNodeId, encrypted);
+          try {
+            client.sendData(srcNodeId, encrypted);
+          } catch {
+            // Best-effort ack; agent will retry if needed.
+          }
         }
         break;
       }
       case "heartbeat": {
         const devId = msg.device_id || srcNodeId;
         const existing = this.getDevice(devId);
-        if (existing) {
-          const hbVersion = normalizeVersion(msg.body.agent_version ?? msg.body.version);
-          const hbIp = normalizeIp(msg.body.public_ip ?? msg.body.observed_ip);
-          const hbLocation = normalizeLocation(msg.body.location);
-          const ipChanged = hbIp !== undefined && hbIp !== existing.publicIp;
-          const effectiveIp = hbIp ?? existing.publicIp;
-          let nextManifest: CapabilityManifest | undefined;
-          if (existing.manifest) {
-            nextManifest = {
-              ...existing.manifest,
-              ...(hbVersion !== undefined && existing.tier !== "mcu"
-                ? { version: hbVersion, agent_version: hbVersion }
-                : {}),
-              ...(hbIp !== undefined && existing.tier !== "mcu" ? { public_ip: hbIp } : {}),
-              ...(hbLocation !== undefined && existing.tier !== "mcu"
-                ? { location: hbLocation }
-                : {}),
-            };
-            if (ipChanged && hbLocation === undefined && existing.tier !== "mcu") {
-              delete nextManifest.location;
-            }
-          }
-          const nextTwin: DeviceTwin = {
-            ...existing,
-            status: "online",
-            alertSuppressed: false,
-            ...(hbVersion !== undefined ? { agentVersion: hbVersion } : {}),
-            ...(hbIp !== undefined ? { publicIp: hbIp } : {}),
-            ...(hbLocation !== undefined
-              ? { location: hbLocation, ...(effectiveIp ? { locationIp: effectiveIp } : {}) }
+        if (!existing) {
+          // Unknown Tier 1 peer in same cluster: trigger rate-limited probe to fetch its full manifest.
+          this.triggerPeerProbe(devId);
+          break;
+        }
+        const wasOffline = existing.status !== "online";
+        const now = this.nowMs();
+        const hbVersion = normalizeVersion(msg.body.agent_version ?? msg.body.version);
+        const hbIp = normalizeIp(msg.body.public_ip ?? msg.body.observed_ip);
+        const hbLocation = normalizeLocation(msg.body.location);
+        const ipChanged = hbIp !== undefined && hbIp !== existing.publicIp;
+        const effectiveIp = hbIp ?? existing.publicIp;
+        let nextManifest: CapabilityManifest | undefined;
+        if (existing.manifest) {
+          nextManifest = {
+            ...existing.manifest,
+            ...(hbVersion !== undefined && existing.tier !== "mcu"
+              ? { version: hbVersion, agent_version: hbVersion }
               : {}),
-            ...(nextManifest ? { manifest: nextManifest } : {}),
-            lastSeenAt: nowIso(),
-            lastSeenMs: Date.now(),
-            reportedState: { ...existing.reportedState, ...msg.body },
+            ...(hbIp !== undefined && existing.tier !== "mcu" ? { public_ip: hbIp } : {}),
+            ...(hbLocation !== undefined && existing.tier !== "mcu"
+              ? { location: hbLocation }
+              : {}),
           };
-          if (ipChanged && hbLocation === undefined) {
-            delete nextTwin.location;
-            delete nextTwin.locationIp;
+          if (ipChanged && hbLocation === undefined && existing.tier !== "mcu") {
+            delete nextManifest.location;
           }
-          const saved = this.saveDevice(nextTwin);
-          if (
-            saved.tier === "os" &&
-            saved.publicIp &&
-            (!saved.location || saved.locationIp !== saved.publicIp)
-          ) {
-            this.scheduleLocationLookup(saved.deviceId, saved.publicIp);
-          }
+        }
+        const nextTwin: DeviceTwin = {
+          ...existing,
+          status: "online",
+          alertSuppressed: false,
+          ...(hbVersion !== undefined ? { agentVersion: hbVersion } : {}),
+          ...(hbIp !== undefined ? { publicIp: hbIp } : {}),
+          ...(hbLocation !== undefined
+            ? { location: hbLocation, ...(effectiveIp ? { locationIp: effectiveIp } : {}) }
+            : {}),
+          ...(nextManifest ? { manifest: nextManifest } : {}),
+          lastSeenAt: new Date(now).toISOString(),
+          lastSeenMs: now,
+          reportedState: { ...existing.reportedState, ...msg.body },
+        };
+        if (ipChanged && hbLocation === undefined) {
+          delete nextTwin.location;
+          delete nextTwin.locationIp;
+        }
+        const saved = this.saveDevice(nextTwin);
+        if (wasOffline && saved.tier === "os") {
+          this.restoreChildMcusForParent(saved.deviceId, saved.clusterId);
+        }
+        const reportedSandboxLevel = isRecord(msg.body.sandbox)
+          ? inferSandboxLevel(msg.body.sandbox, saved.sandboxLevel)
+          : saved.sandboxLevel;
+        if (
+          saved.tier === "os" &&
+          saved.desiredSandboxLevel &&
+          saved.manifest?.sandbox?.locked !== true &&
+          saved.sandboxSyncState !== "locked" &&
+          saved.sandboxSyncState !== "unsupported" &&
+          (saved.sandboxSyncState === "pending" ||
+            (reportedSandboxLevel !== undefined && reportedSandboxLevel !== saved.desiredSandboxLevel))
+        ) {
+          void this.syncDesiredSandbox(saved.deviceId).catch(() => {});
+        }
+        if (
+          saved.tier === "os" &&
+          saved.publicIp &&
+          (!saved.location || saved.locationIp !== saved.publicIp)
+        ) {
+          this.scheduleLocationLookup(saved.deviceId, saved.publicIp);
         }
         break;
       }
       case "rpc_resp": {
+        const devId = msg.device_id || srcNodeId;
+        const existing = this.getDevice(devId);
+        if (existing && existing.clusterId === cfg.clusterId && existing.tier === "os") {
+          const now = this.nowMs();
+          const wasOffline = existing.status !== "online";
+          this.saveDevice({
+            ...existing,
+            status: "online",
+            alertSuppressed: false,
+            lastSeenAt: new Date(now).toISOString(),
+            lastSeenMs: now,
+          });
+          if (wasOffline) {
+            this.restoreChildMcusForParent(existing.deviceId, existing.clusterId);
+          }
+        }
         const pending = this.pendingTier1Rpcs.get(msg.req_id);
         if (pending) {
           clearTimeout(pending.timer);
@@ -3424,7 +4046,7 @@ export class DeviceManager {
         },
       );
       if (twin.pendingQueue.length > 0) {
-        void this.flushPendingQueue(twin.deviceId);
+        void this.flushPendingQueue(twin.deviceId).catch(() => {});
       }
       return;
     }
@@ -3450,14 +4072,18 @@ export class DeviceManager {
         const nextQueue = existing.pendingQueue.filter((q) => q.seqId !== env.seq_id);
         const nextReported = res.ok
           ? { ...existing.reportedState, ...res.d, [res.a]: res.d }
-          : existing.reportedState;
+          : { ...existing.reportedState };
+        if (PRE_UNREACHABLE_STATUS_KEY in nextReported) {
+          delete nextReported[PRE_UNREACHABLE_STATUS_KEY];
+        }
+        const now = this.nowMs();
         this.saveDevice({
           ...existing,
           status: "online",
           relayNodeId,
           alertSuppressed: false,
-          lastSeenAt: nowIso(),
-          lastSeenMs: Date.now(),
+          lastSeenAt: new Date(now).toISOString(),
+          lastSeenMs: now,
           lastAckedSeqId: Math.max(existing.lastAckedSeqId, env.seq_id),
           seenUplinkSeqIds: nextSeen,
           pendingQueue: nextQueue,
@@ -3511,10 +4137,13 @@ export class DeviceManager {
             : (candidates.find((c) => c.length > 0) ?? "");
       }
       if (offlinePeer) {
-        this.handleTier1Disconnect(offlinePeer);
+        this.handleTier1Disconnect(offlinePeer, "relay reported peer offline");
       } else {
-        // Fallback: reject oldest pending waiters if relay didn't identify peer in src/dst/reason.
-        this.failAllPending(`Relay peer offline: ${err.reason}`);
+        // Do NOT failAllPending across unrelated healthy devices when peer is unidentified.
+        this.updateBoard(
+          "waiting",
+          `Relay 0x81 ErrOffline without peer identifier (${err.reason}); ignoring to protect healthy peers`,
+        );
       }
       return;
     }
@@ -3531,6 +4160,12 @@ export class DeviceManager {
     transportTargetId: string,
     timeoutMs: number,
   ): Promise<unknown> {
+    const existing = map.get(key);
+    if (existing) {
+      clearTimeout(existing.timer);
+      map.delete(key);
+      existing.reject(new Error(`Superseded by newer RPC request (${key}) for ${deviceId}`));
+    }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         map.delete(key);

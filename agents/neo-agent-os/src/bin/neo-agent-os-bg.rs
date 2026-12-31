@@ -12,12 +12,43 @@ use std::time::{Duration, Instant};
 const RESTART_FOR_UPDATE_EXIT_CODE: i32 = 75;
 const RAPID_RESTART_WINDOW: Duration = Duration::from_secs(30);
 const RAPID_RESTART_THRESHOLD: u32 = 5;
+const CRASH_BACKOFF_SCHEDULE_SECS: &[u64] = &[1, 2, 4, 8, 15, 30];
+const HEALTHY_RUN_RESET_WINDOW: Duration = Duration::from_secs(60);
 
 fn restart_backoff(rapid_count: u32) -> Duration {
     if rapid_count > RAPID_RESTART_THRESHOLD {
         Duration::from_secs(2)
     } else {
         Duration::from_millis(250)
+    }
+}
+
+fn crash_restart_backoff(consecutive_crashes: u32) -> Duration {
+    let idx = consecutive_crashes
+        .saturating_sub(1)
+        .min((CRASH_BACKOFF_SCHEDULE_SECS.len() - 1) as u32) as usize;
+    Duration::from_secs(CRASH_BACKOFF_SCHEDULE_SECS[idx])
+}
+
+fn next_crash_backoff(consecutive_crashes: u32, ran_for: Duration) -> (u32, Duration) {
+    let next_count = if ran_for >= HEALTHY_RUN_RESET_WINDOW {
+        1
+    } else {
+        consecutive_crashes.saturating_add(1)
+    };
+    (next_count, crash_restart_backoff(next_count))
+}
+
+fn append_supervisor_log(log_file: Option<&Path>, msg: &str) {
+    use std::io::Write;
+    let Some(path) = log_file else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[neo-agent-os-bg] {msg}");
     }
 }
 
@@ -187,6 +218,9 @@ fn main() -> ExitCode {
 
     let mut rapid_restarts: u32 = 0;
     let mut last_restart_at: Option<Instant> = None;
+    let mut consecutive_crashes: u32 = 0;
+    let mut launch_count: u64 = 0;
+    let mut consecutive_not_found: u32 = 0;
 
     loop {
         let (stdout, stderr) = open_log_stdio(log_file.as_deref());
@@ -197,6 +231,10 @@ fn main() -> ExitCode {
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
+        if launch_count > 0 {
+            cmd.env_remove("NEO_UPDATE_WAIT_PID");
+        }
+        launch_count = launch_count.saturating_add(1);
 
         #[cfg(target_os = "windows")]
         {
@@ -205,37 +243,103 @@ fn main() -> ExitCode {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
+        let child_started = Instant::now();
         let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(_) => return ExitCode::from(1),
+            Ok(c) => {
+                consecutive_not_found = 0;
+                c
+            }
+            Err(e) => {
+                append_supervisor_log(
+                    log_file.as_deref(),
+                    &format!("failed to spawn {}: {e}", target_bin.display()),
+                );
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    consecutive_not_found = consecutive_not_found.saturating_add(1);
+                    if consecutive_not_found >= 5 {
+                        return ExitCode::from(1);
+                    }
+                }
+                let (next_crashes, delay) =
+                    next_crash_backoff(consecutive_crashes, Duration::ZERO);
+                consecutive_crashes = next_crashes;
+                std::thread::sleep(delay);
+                continue;
+            }
         };
 
         #[cfg(target_os = "windows")]
-        let job = win_job::KillOnCloseJob::attach(&child);
+        let job = {
+            let attached = win_job::KillOnCloseJob::attach(&child);
+            if attached.is_none() {
+                append_supervisor_log(
+                    log_file.as_deref(),
+                    "warning: failed to attach Windows KillOnCloseJob to child process; continuing without job object",
+                );
+            }
+            attached
+        };
 
         let wait_res = child.wait();
+        let ran_for = child_started.elapsed();
 
         #[cfg(target_os = "windows")]
         drop(job);
 
         match wait_res {
             Ok(status) => match status.code() {
+                Some(0) => return ExitCode::SUCCESS,
                 Some(RESTART_FOR_UPDATE_EXIT_CODE) => {
+                    consecutive_crashes = 0;
                     let now = Instant::now();
-                    if last_restart_at.is_some_and(|prev| now.duration_since(prev) <= RAPID_RESTART_WINDOW) {
+                    if last_restart_at
+                        .is_some_and(|prev| now.duration_since(prev) <= RAPID_RESTART_WINDOW)
+                    {
                         rapid_restarts = rapid_restarts.saturating_add(1);
                     } else {
                         rapid_restarts = 1;
                     }
                     last_restart_at = Some(now);
-                    std::thread::sleep(restart_backoff(rapid_restarts));
+                    let delay = restart_backoff(rapid_restarts);
+                    append_supervisor_log(
+                        log_file.as_deref(),
+                        &format!(
+                            "child requested update restart (exit {RESTART_FOR_UPDATE_EXIT_CODE}); respawning in {}ms",
+                            delay.as_millis()
+                        ),
+                    );
+                    std::thread::sleep(delay);
                     continue;
                 }
-                Some(code) if (0..=255).contains(&code) => return ExitCode::from(code as u8),
-                Some(_) => return ExitCode::from(1),
+                Some(code) => {
+                    let (next_crashes, delay) = next_crash_backoff(consecutive_crashes, ran_for);
+                    consecutive_crashes = next_crashes;
+                    append_supervisor_log(
+                        log_file.as_deref(),
+                        &format!(
+                            "child exited unexpectedly with code {code} after {}s; respawning in {}s (crash #{consecutive_crashes})",
+                            ran_for.as_secs(),
+                            delay.as_secs()
+                        ),
+                    );
+                    std::thread::sleep(delay);
+                    continue;
+                }
                 None => return ExitCode::SUCCESS,
             },
-            Err(_) => return ExitCode::from(1),
+            Err(e) => {
+                let (next_crashes, delay) = next_crash_backoff(consecutive_crashes, ran_for);
+                consecutive_crashes = next_crashes;
+                append_supervisor_log(
+                    log_file.as_deref(),
+                    &format!(
+                        "failed waiting on child ({e}); respawning in {}s (crash #{consecutive_crashes})",
+                        delay.as_secs()
+                    ),
+                );
+                std::thread::sleep(delay);
+                continue;
+            }
         }
     }
 }
@@ -281,5 +385,20 @@ mod tests {
         assert_eq!(restart_backoff(1), Duration::from_millis(250));
         assert_eq!(restart_backoff(RAPID_RESTART_THRESHOLD), Duration::from_millis(250));
         assert_eq!(restart_backoff(RAPID_RESTART_THRESHOLD + 1), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn crash_backoff_escalates_and_resets_after_healthy_run() {
+        let mut crashes = 0u32;
+        let expected_secs = [1u64, 2, 4, 8, 15, 30, 30, 30];
+        for want in expected_secs {
+            let (next, delay) = next_crash_backoff(crashes, Duration::from_secs(5));
+            assert_eq!(delay, Duration::from_secs(want));
+            crashes = next;
+        }
+        // Running healthy for >= 60s resets crash backoff back to 1s
+        let (reset_count, reset_delay) = next_crash_backoff(crashes, Duration::from_secs(60));
+        assert_eq!(reset_count, 1);
+        assert_eq!(reset_delay, Duration::from_secs(1));
     }
 }

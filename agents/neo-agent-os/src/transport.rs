@@ -7,11 +7,13 @@ use crate::protocol::{
     derive_e2e_key, open_device_message, open_file_frame, seal_device_message, seal_file_frame,
     stun_probe, udp_punch_peer, BootstrapResponse, DeviceMessage, FileFrame, RelayEnvelope,
     RelayFlags, RelayFrame, SignalMessage, E2E_ENVELOPE_VERSION, FILE_ENVELOPE_VERSION,
+    MAX_RELAY_PAYLOAD_LEN, MAX_SAFE_RELAY_WIRE_BYTES,
 };
 use crate::relay_bridge::RelayBridge;
 use crate::updater::{execute_self_update, RestartPlan, RollbackAction, SelfUpdateRequest, UpdaterManager};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
+use socket2::{SockRef, TcpKeepalive};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,7 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
@@ -29,6 +31,330 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use url::Url;
 
 const OFFLINE_RING_CAP: usize = 128;
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(20);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const OBSERVED_IP_TIMEOUT: Duration = Duration::from_millis(1500);
+const LIVENESS_WALL_TIMEOUT: Duration = Duration::from_secs(75);
+const LIVENESS_SLEEP_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
+const LIVENESS_MAX_UNANSWERED_PINGS: u32 = 2;
+const STABILITY_WINDOW: Duration = Duration::from_secs(15);
+const RELAY_BASE_BACKOFF_MS: u64 = 500;
+const RELAY_MAX_BACKOFF_MS: u64 = 15_000;
+const SIGNAL_BASE_BACKOFF_MS: u64 = 1_000;
+const SIGNAL_MAX_BACKOFF_MS: u64 = 30_000;
+const DUPLICATE_INSTANCE_CLOSE_CODE: u16 = 4001;
+const DUPLICATE_MIN_BACKOFF_MS: u64 = 15_000;
+const AUTH_MIN_BACKOFF_MS: u64 = 2_000;
+const ELEVATED_MAX_BACKOFF_MS: u64 = 60_000;
+const MAX_CONCURRENT_DEVICE_MSG_HANDLERS: usize = 32;
+const MAX_CONCURRENT_UDP_PUNCHES: usize = 8;
+const FILE_CHANNEL_CAPACITY: usize = 512;
+const MAX_INBOUND_FILE_OVERFLOW_WAITERS: usize = 32;
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WsConnectError {
+    http_status: Option<u16>,
+    message: String,
+}
+
+impl WsConnectError {
+    fn is_auth_error(&self) -> bool {
+        matches!(self.http_status, Some(401 | 403))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SendFrameError {
+    /// Serialization, encryption, or wire-size budget failure. The WS connection is still healthy;
+    /// do NOT disconnect or enqueue the unencodable frame into `offline_ring`.
+    Encode(String),
+    /// Underlying WebSocket sink I/O error or write timeout.
+    Transport(String),
+}
+
+impl std::fmt::Display for SendFrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Encode(e) => write!(f, "encode error: {e}"),
+            Self::Transport(e) => write!(f, "transport error: {e}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WatchdogAction {
+    Healthy,
+    ProbeUrgent {
+        wall_elapsed: Duration,
+        mono_elapsed: Duration,
+    },
+    Disconnect(String),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LivenessWatchdog {
+    last_rx_mono: Instant,
+    last_rx_wall: SystemTime,
+    unanswered_pings: u32,
+    connected_at: Instant,
+}
+
+impl LivenessWatchdog {
+    pub(crate) fn new() -> Self {
+        Self::new_at(Instant::now(), SystemTime::now())
+    }
+
+    pub(crate) fn new_at(mono: Instant, wall: SystemTime) -> Self {
+        Self {
+            last_rx_mono: mono,
+            last_rx_wall: wall,
+            unanswered_pings: 0,
+            connected_at: mono,
+        }
+    }
+
+    pub(crate) fn record_rx(&mut self) {
+        self.record_rx_at(Instant::now(), SystemTime::now());
+    }
+
+    pub(crate) fn record_rx_at(&mut self, mono: Instant, wall: SystemTime) {
+        self.last_rx_mono = mono;
+        self.last_rx_wall = wall;
+        self.unanswered_pings = 0;
+    }
+
+    pub(crate) fn evaluate_tick(&mut self) -> WatchdogAction {
+        self.evaluate_tick_at(Instant::now(), SystemTime::now())
+    }
+
+    pub(crate) fn evaluate_tick_at(
+        &mut self,
+        now_mono: Instant,
+        now_wall: SystemTime,
+    ) -> WatchdogAction {
+        let wall_elapsed = now_wall
+            .duration_since(self.last_rx_wall)
+            .unwrap_or(Duration::ZERO);
+        let mono_elapsed = now_mono.saturating_duration_since(self.last_rx_mono);
+
+        if self.unanswered_pings >= LIVENESS_MAX_UNANSWERED_PINGS {
+            return WatchdogAction::Disconnect(format!(
+                "liveness timeout: unanswered_pings={} >= {} (mono_elapsed={:.1}s, wall_elapsed={:.1}s)",
+                self.unanswered_pings,
+                LIVENESS_MAX_UNANSWERED_PINGS,
+                mono_elapsed.as_secs_f64(),
+                wall_elapsed.as_secs_f64()
+            ));
+        }
+
+        if mono_elapsed > LIVENESS_WALL_TIMEOUT && self.unanswered_pings >= 1 {
+            return WatchdogAction::Disconnect(format!(
+                "liveness timeout: mono_elapsed={:.1}s > {}s with unanswered_pings={} (wall_elapsed={:.1}s)",
+                mono_elapsed.as_secs_f64(),
+                LIVENESS_WALL_TIMEOUT.as_secs(),
+                self.unanswered_pings,
+                wall_elapsed.as_secs_f64()
+            ));
+        }
+
+        if wall_elapsed > LIVENESS_WALL_TIMEOUT && self.unanswered_pings >= 1 {
+            return WatchdogAction::Disconnect(format!(
+                "liveness/sleep-wake timeout: wall_elapsed={:.1}s > {}s with unanswered_pings={} (mono_elapsed={:.1}s)",
+                wall_elapsed.as_secs_f64(),
+                LIVENESS_WALL_TIMEOUT.as_secs(),
+                self.unanswered_pings,
+                mono_elapsed.as_secs_f64()
+            ));
+        }
+
+        // Pure forward NTP step (wall_elapsed > 75s with unanswered_pings == 0) or OS sleep/wake
+        // clock jump: reset last_rx_wall baseline and send an immediate urgent probe so a healthy
+        // socket answers Pong and stays connected while a dead socket disconnects on the next tick.
+        if wall_elapsed > LIVENESS_WALL_TIMEOUT
+            || mono_elapsed > LIVENESS_WALL_TIMEOUT
+            || wall_elapsed > mono_elapsed.saturating_add(LIVENESS_SLEEP_JUMP_THRESHOLD)
+        {
+            self.last_rx_wall = now_wall;
+            return WatchdogAction::ProbeUrgent {
+                wall_elapsed,
+                mono_elapsed,
+            };
+        }
+
+        WatchdogAction::Healthy
+    }
+
+    pub(crate) fn mark_ping_sent(&mut self, urgent_probe: bool) {
+        if urgent_probe {
+            self.unanswered_pings = self
+                .unanswered_pings
+                .saturating_add(1)
+                .max(LIVENESS_MAX_UNANSWERED_PINGS);
+        } else {
+            self.unanswered_pings = self.unanswered_pings.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn connected_duration(&self) -> Duration {
+        self.connected_at.elapsed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unanswered_pings(&self) -> u32 {
+        self.unanswered_pings
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisconnectOutcome {
+    SessionEnded {
+        duration: Duration,
+        close_code: Option<u16>,
+    },
+    ConnectFailed {
+        is_auth_error: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ReconnectBackoff {
+    base_ms: u64,
+    normal_max_ms: u64,
+    current_ms: u64,
+}
+
+impl ReconnectBackoff {
+    pub(crate) fn new(base_ms: u64, normal_max_ms: u64) -> Self {
+        Self {
+            base_ms,
+            normal_max_ms,
+            current_ms: base_ms,
+        }
+    }
+
+    pub(crate) fn next_delay_ms(&mut self, outcome: DisconnectOutcome) -> u64 {
+        match outcome {
+            DisconnectOutcome::SessionEnded {
+                close_code: Some(DUPLICATE_INSTANCE_CLOSE_CODE),
+                ..
+            } => {
+                let delay = self
+                    .current_ms
+                    .max(DUPLICATE_MIN_BACKOFF_MS)
+                    .min(ELEVATED_MAX_BACKOFF_MS);
+                self.current_ms = delay.saturating_mul(2).min(ELEVATED_MAX_BACKOFF_MS);
+                delay
+            }
+            DisconnectOutcome::SessionEnded { duration, .. } => {
+                if duration >= STABILITY_WINDOW {
+                    let delay = self.base_ms;
+                    self.current_ms = self.base_ms.saturating_mul(2).min(self.normal_max_ms);
+                    delay
+                } else {
+                    let delay = self.current_ms.min(self.normal_max_ms);
+                    self.current_ms = delay.saturating_mul(2).min(self.normal_max_ms);
+                    delay
+                }
+            }
+            DisconnectOutcome::ConnectFailed {
+                is_auth_error: true,
+            } => {
+                let delay = self
+                    .current_ms
+                    .max(AUTH_MIN_BACKOFF_MS)
+                    .min(ELEVATED_MAX_BACKOFF_MS);
+                self.current_ms = delay.saturating_mul(2).min(ELEVATED_MAX_BACKOFF_MS);
+                delay
+            }
+            DisconnectOutcome::ConnectFailed {
+                is_auth_error: false,
+            } => {
+                let delay = self.current_ms.min(self.normal_max_ms);
+                self.current_ms = delay.saturating_mul(2).min(self.normal_max_ms);
+                delay
+            }
+        }
+    }
+}
+
+pub(crate) fn apply_jitter_with_factor(base_ms: u64, factor: f64) -> u64 {
+    ((base_ms as f64) * factor).round().max(1.0) as u64
+}
+
+pub(crate) fn compute_reconnect_sleep_ms(base_ms: u64, close_code: Option<u16>) -> u64 {
+    use rand::Rng;
+    let factor = rand::thread_rng().gen_range(0.75_f64..=1.25_f64);
+    let jittered = apply_jitter_with_factor(base_ms, factor);
+    if close_code == Some(DUPLICATE_INSTANCE_CLOSE_CODE) {
+        jittered.max(DUPLICATE_MIN_BACKOFF_MS)
+    } else {
+        jittered
+    }
+}
+
+pub(crate) fn is_master_peer(src: &str, configured_master: &str) -> bool {
+    src == configured_master || src.starts_with("master-")
+}
+
+/// Determines whether an E2E-authenticated inbound `DeviceMessage` from `src` should update
+/// `active_master` (supports arbitrary custom `masterNodeId` values during failover while
+/// preventing non-control peer traffic or self-looped frames from hijacking `active_master`).
+pub(crate) fn should_update_active_master(
+    src: &str,
+    local_device_id: &str,
+    configured_master: &str,
+    current_master: &str,
+    manifest_pending_retry: bool,
+    msg: &DeviceMessage,
+) -> bool {
+    if is_master_peer(src, configured_master) {
+        return true;
+    }
+    if src.is_empty() || src == local_device_id {
+        return false;
+    }
+    let is_master_control = matches!(msg.kind.as_str(), "rpc_req" | "relay_envelope");
+    if !is_master_control {
+        return false;
+    }
+    if manifest_pending_retry {
+        return true;
+    }
+    let is_takeover_rpc = msg.kind == "rpc_req"
+        && matches!(
+            msg.body.get("method").and_then(|v| v.as_str()),
+            Some("probe" | "set_sandbox" | "sandbox.set")
+        );
+    is_takeover_rpc && current_master != src
+}
+
+fn err_offline_targets_master(
+    frame: &RelayFrame,
+    current_master: &str,
+    configured_master: &str,
+) -> bool {
+    let offline_peer = std::str::from_utf8(&frame.payload).unwrap_or("").trim();
+    if !offline_peer.is_empty() {
+        return offline_peer == current_master
+            || offline_peer == configured_master
+            || offline_peer.starts_with("master-");
+    }
+    frame.src == current_master
+        || frame.src == configured_master
+        || frame.dst == current_master
+        || frame.dst == configured_master
+}
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
@@ -337,7 +663,7 @@ fn clean_ip(raw: Option<&str>) -> Option<String> {
 
 pub async fn fetch_whoami_ip(whoami_url: &str, token: &str) -> Option<String> {
     let (status, body) = tokio::time::timeout(
-        Duration::from_secs(2),
+        OBSERVED_IP_TIMEOUT,
         http_request("GET", whoami_url, Some(token), None, &[]),
     )
     .await
@@ -351,17 +677,17 @@ pub async fn fetch_whoami_ip(whoami_url: &str, token: &str) -> Option<String> {
 }
 
 async fn resolve_observed_ip(endpoints: &RelayEndpoints, token: &str) -> Option<String> {
-    if let Ok(Ok(boot)) = tokio::time::timeout(
-        Duration::from_secs(2),
-        fetch_bootstrap(&endpoints.bootstrap_url, token),
-    )
-    .await
-    {
-        if let Some(ip) = clean_ip(boot.observed_ip.as_deref()) {
-            return Some(ip);
+    tokio::time::timeout(OBSERVED_IP_TIMEOUT, async {
+        if let Ok(boot) = fetch_bootstrap(&endpoints.bootstrap_url, token).await {
+            if let Some(ip) = clean_ip(boot.observed_ip.as_deref()) {
+                return Some(ip);
+            }
         }
-    }
-    fetch_whoami_ip(&endpoints.whoami_url, token).await
+        fetch_whoami_ip(&endpoints.whoami_url, token).await
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
@@ -433,6 +759,142 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn configure_ws_tcp_stream(tcp: &TcpStream) {
+    if let Err(e) = tcp.set_nodelay(true) {
+        eprintln!("[transport] warning: failed to set TCP_NODELAY: {e}");
+    }
+    let keepalive = TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    if let Err(e) = SockRef::from(tcp).set_tcp_keepalive(&keepalive) {
+        eprintln!("[transport] warning: failed to configure TCP keepalive: {e}");
+    }
+}
+
+async fn ws_send_with_timeout<S>(
+    ws_sink: &mut S,
+    msg: WsMessage,
+    timeout: Duration,
+) -> Result<(), String>
+where
+    S: SinkExt<WsMessage> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    tokio::time::timeout(timeout, ws_sink.send(msg))
+        .await
+        .map_err(|_| format!("WS send timed out after {}s", timeout.as_secs()))?
+        .map_err(|e| format!("WS send error: {e}"))
+}
+
+async fn ws_send_timeout<S>(ws_sink: &mut S, msg: WsMessage) -> Result<(), String>
+where
+    S: SinkExt<WsMessage> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    ws_send_with_timeout(ws_sink, msg, WS_WRITE_TIMEOUT).await
+}
+
+async fn ws_flush_with_timeout<S>(ws_sink: &mut S, timeout: Duration) -> Result<(), String>
+where
+    S: SinkExt<WsMessage> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    tokio::time::timeout(timeout, ws_sink.flush())
+        .await
+        .map_err(|_| format!("WS flush timed out after {}s", timeout.as_secs()))?
+        .map_err(|e| format!("WS flush error: {e}"))
+}
+
+async fn ws_flush_timeout<S>(ws_sink: &mut S) -> Result<(), String>
+where
+    S: SinkExt<WsMessage> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    ws_flush_with_timeout(ws_sink, WS_WRITE_TIMEOUT).await
+}
+
+async fn connect_ws_bearer_detailed(
+    ws_url: &str,
+    token: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+    WsConnectError,
+> {
+    let url = Url::parse(ws_url).map_err(|e| WsConnectError {
+        http_status: None,
+        message: format!("invalid WS URL '{ws_url}': {e}"),
+    })?;
+    let raw_host = url.host_str().ok_or_else(|| WsConnectError {
+        http_status: None,
+        message: format!("WS URL missing host: {ws_url}"),
+    })?;
+    let host_for_dial = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .or_else(|| match url.scheme() {
+            "wss" => Some(443),
+            "ws" => Some(80),
+            _ => None,
+        })
+        .ok_or_else(|| WsConnectError {
+            http_status: None,
+            message: format!("unsupported WS URL scheme in '{ws_url}'"),
+        })?;
+
+    let mut req = ws_url.into_client_request().map_err(|e| WsConnectError {
+        http_status: None,
+        message: format!("invalid WS URL '{ws_url}': {e}"),
+    })?;
+    req.headers_mut().insert(
+        "Authorization",
+        format!("Bearer {token}")
+            .parse()
+            .map_err(|_| WsConnectError {
+                http_status: None,
+                message: "invalid token header value".to_string(),
+            })?,
+    );
+
+    let ws_url_owned = ws_url.to_string();
+    let connect_fut = async move {
+        let tcp = TcpStream::connect((host_for_dial.as_str(), port))
+            .await
+            .map_err(|e| WsConnectError {
+                http_status: None,
+                message: format!("WS TCP connect failed ({ws_url_owned}): {e}"),
+            })?;
+        configure_ws_tcp_stream(&tcp);
+
+        let (stream, _) =
+            tokio_tungstenite::client_async_tls_with_config(req, tcp, None, None)
+                .await
+                .map_err(|e| match e {
+                    tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                        let status = resp.status().as_u16();
+                        WsConnectError {
+                            http_status: Some(status),
+                            message: format!("WS connect failed ({ws_url_owned}): HTTP {status}"),
+                        }
+                    }
+                    other => WsConnectError {
+                        http_status: None,
+                        message: format!("WS connect failed ({ws_url_owned}): {other}"),
+                    },
+                })?;
+        Ok(stream)
+    };
+
+    tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_fut)
+        .await
+        .map_err(|_| WsConnectError {
+            http_status: None,
+            message: format!("WS connect timed out: {ws_url}"),
+        })?
+}
+
 pub(crate) async fn connect_ws_bearer(
     ws_url: &str,
     token: &str,
@@ -442,23 +904,9 @@ pub(crate) async fn connect_ws_bearer(
     >,
     String,
 > {
-    let mut req = ws_url
-        .into_client_request()
-        .map_err(|e| format!("invalid WS URL '{ws_url}': {e}"))?;
-    req.headers_mut().insert(
-        "Authorization",
-        format!("Bearer {token}")
-            .parse()
-            .map_err(|_| "invalid token header value".to_string())?,
-    );
-    let (stream, _) = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::connect_async(req),
-    )
-    .await
-    .map_err(|_| format!("WS connect timed out: {ws_url}"))?
-    .map_err(|e| format!("WS connect failed ({ws_url}): {e}"))?;
-    Ok(stream)
+    connect_ws_bearer_detailed(ws_url, token)
+        .await
+        .map_err(|e| e.message)
 }
 
 fn build_manifest_body(
@@ -503,11 +951,13 @@ pub async fn run_one_shot_check(cfg: &AgentConfig, policy: &Policy) -> Result<()
         ts_ms: Some(now_ms()),
         ..SignalMessage::new("register")
     };
-    sig_ws
-        .send(WsMessage::Text(serde_json::to_string(&reg).unwrap().into()))
-        .await
-        .map_err(|e| format!("signal send failed: {e}"))?;
-    let _ = sig_ws.close(None).await;
+    ws_send_timeout(
+        &mut sig_ws,
+        WsMessage::Text(serde_json::to_string(&reg).unwrap().into()),
+    )
+    .await
+    .map_err(|e| format!("signal send failed: {e}"))?;
+    let _ = tokio::time::timeout(WS_SHUTDOWN_WRITE_TIMEOUT, sig_ws.close(None)).await;
 
     // Verify /v1/relay binary Ping/Pong + encrypted manifest framing
     let mut relay_ws = connect_ws_bearer(&endpoints.relay_url, &cfg.token).await?;
@@ -517,8 +967,7 @@ pub async fn run_one_shot_check(cfg: &AgentConfig, policy: &Policy) -> Result<()
         dst: String::new(),
         payload: Vec::new(),
     };
-    relay_ws
-        .send(WsMessage::Binary(ping.encode()?.into()))
+    ws_send_timeout(&mut relay_ws, WsMessage::Binary(ping.encode()?.into()))
         .await
         .map_err(|e| format!("relay ping send failed: {e}"))?;
 
@@ -539,8 +988,7 @@ pub async fn run_one_shot_check(cfg: &AgentConfig, policy: &Policy) -> Result<()
         dst: cfg.master_id.clone(),
         payload: sealed,
     };
-    relay_ws
-        .send(WsMessage::Binary(frame.encode()?.into()))
+    ws_send_timeout(&mut relay_ws, WsMessage::Binary(frame.encode()?.into()))
         .await
         .map_err(|e| format!("relay manifest send failed: {e}"))?;
 
@@ -552,16 +1000,43 @@ pub async fn run_one_shot_check(cfg: &AgentConfig, policy: &Policy) -> Result<()
             eprintln!("[one-shot-check] relay frame rx flags={:?}", rf.flags);
         }
     }
-    let _ = relay_ws.close(None).await;
+    let _ = tokio::time::timeout(WS_SHUTDOWN_WRITE_TIMEOUT, relay_ws.close(None)).await;
     eprintln!("[one-shot-check] all checks passed");
     Ok(())
+}
+
+async fn build_manifest_device_message(
+    cfg: &AgentConfig,
+    policy: &Arc<std::sync::RwLock<Policy>>,
+    mcp_manager: &Arc<McpManager>,
+    observed_public_ip: &Arc<Mutex<Option<String>>>,
+) -> DeviceMessage {
+    let policy_snap = policy.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mcp_summary = mcp_manager.catalog_summary().await;
+    let mut manifest = CapabilityProber::probe_with_mcp(
+        &policy_snap,
+        &cfg.device_id,
+        cfg.relay_enabled,
+        Some(&cfg.mqtt_bind),
+        cfg.uart_device.as_deref(),
+        Some(mcp_summary),
+    );
+    manifest.public_ip = observed_public_ip.lock().await.clone();
+    DeviceMessage {
+        v: 1,
+        kind: "manifest".to_string(),
+        req_id: format!("manifest-{}", now_ms()),
+        cluster_id: cfg.cluster_id.clone(),
+        device_id: cfg.device_id.clone(),
+        ts_ms: now_ms(),
+        body: build_manifest_body(&manifest, cfg.enroll_id.as_deref()),
+    }
 }
 
 pub async fn run_agent(
     cfg: AgentConfig,
     policy: Arc<std::sync::RwLock<Policy>>,
 ) -> Result<AgentExit, String> {
-    let boot_started = Instant::now();
     let endpoints = derive_endpoints(&cfg.relay_url)?;
     let e2e_key = derive_e2e_key(&cfg.cluster_id, &cfg.e2e_secret);
     let executor = Arc::new(
@@ -575,10 +1050,16 @@ pub async fn run_agent(
         cfg.sandbox_override_path.clone(),
         cfg.ota_cache_dir.clone(),
     ));
+    // Warm static host info cache on blocking pool (avoids synchronous sysctl/hostname on async threads)
+    // and perform initial MCP discovery BEFORE starting the updater boot commit timer.
+    CapabilityProber::warm_cache().await;
     mcp_manager.discover_initial().await;
-    let mcp_reaper_handle = mcp_manager.spawn_idle_reaper();
+    let boot_started = Instant::now();
+
+    let _mcp_reaper_guard = AbortOnDrop(mcp_manager.spawn_idle_reaper());
     let updating_flag = Arc::new(AtomicBool::new(false));
     let (restart_tx, mut restart_rx) = oneshot::channel::<RestartPlan>();
+    let mut restart_rx_open = true;
     let restart_slot = Arc::new(Mutex::new(Some(restart_tx)));
 
     let mut updater = cfg
@@ -589,17 +1070,19 @@ pub async fn run_agent(
 
     let (uplink_tx, mut uplink_rx) = mpsc::channel::<RelayEnvelope>(128);
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<(String, DeviceMessage)>(256);
-    let (outbound_file_tx, mut outbound_file_rx) = mpsc::channel::<OutboundFileFrame>(256);
+    let (outbound_file_tx, mut outbound_file_rx) =
+        mpsc::channel::<OutboundFileFrame>(FILE_CHANNEL_CAPACITY);
     let file_transfers = FileTransferManager::new(Arc::clone(&policy), outbound_file_tx);
-    let (inbound_file_tx, mut inbound_file_rx) = mpsc::channel::<(String, FileFrame)>(256);
-    {
+    let (inbound_file_tx, mut inbound_file_rx) =
+        mpsc::channel::<(String, FileFrame)>(FILE_CHANNEL_CAPACITY);
+    let _inbound_file_guard = {
         let ft = Arc::clone(&file_transfers);
-        tokio::spawn(async move {
+        AbortOnDrop(tokio::spawn(async move {
             while let Some((src, file_frame)) = inbound_file_rx.recv().await {
                 ft.handle_incoming_frame(&src, file_frame).await;
             }
-        });
-    }
+        }))
+    };
 
     let relay_bridge = if cfg.relay_enabled {
         let bridge = RelayBridge::new(
@@ -625,14 +1108,17 @@ pub async fn run_agent(
     let offline_ring = Arc::new(Mutex::new(VecDeque::<(String, DeviceMessage)>::with_capacity(
         OFFLINE_RING_CAP,
     )));
+    let msg_dispatch_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DEVICE_MSG_HANDLERS));
+    let inbound_file_overflow_sem = Arc::new(Semaphore::new(MAX_INBOUND_FILE_OVERFLOW_WAITERS));
+    let mcp_poll_in_flight = Arc::new(AtomicBool::new(false));
 
     // Forward Tier 2 MCU uplinks from RelayBridge to outbound Master queue.
-    {
+    let _uplink_guard = {
         let out_tx = outbound_tx.clone();
         let master_ref = Arc::clone(&active_master);
         let cluster_id = cfg.cluster_id.clone();
         let device_id = cfg.device_id.clone();
-        tokio::spawn(async move {
+        AbortOnDrop(tokio::spawn(async move {
             while let Some(env) = uplink_rx.recv().await {
                 let dst = master_ref.lock().await.clone();
                 let msg = DeviceMessage {
@@ -646,315 +1132,715 @@ pub async fn run_agent(
                 };
                 let _ = out_tx.send((dst, msg)).await;
             }
-        });
-    }
+        }))
+    };
 
-    // Best-effort bootstrap + signal/P2P background loop
-    {
+    // Best-effort bootstrap + signal/P2P background loop (automatically aborted on run_agent exit).
+    let signal_handle = {
         let cfg_sig = cfg.clone();
         let endpoints_sig = endpoints.clone();
         let public_ip_sig = Arc::clone(&observed_public_ip);
-        tokio::spawn(async move {
+        AbortOnDrop(tokio::spawn(async move {
             run_signal_loop(cfg_sig, endpoints_sig, public_ip_sig).await;
-        });
-    }
+        }))
+    };
 
-    // Main /v1/relay loop with auto-reconnect and offline ring buffer
-    let mut backoff_ms = 500u64;
+    // Main /v1/relay loop with auto-reconnect, stability-window backoff, and offline ring buffer.
+    let mut backoff = ReconnectBackoff::new(RELAY_BASE_BACKOFF_MS, RELAY_MAX_BACKOFF_MS);
+    let mut initial_ip_resolved = false;
+
     loop {
-        match connect_ws_bearer(&endpoints.relay_url, &cfg.token).await {
+        // Resolve initial observed_ip with a short 1.5s cap BEFORE opening /v1/relay so we never
+        // hold a freshly upgraded WebSocket idle before sending `manifest`.
+        let should_async_refresh_ip = if !initial_ip_resolved {
+            if let Some(ip) = resolve_observed_ip(&endpoints, &cfg.token).await {
+                *observed_public_ip.lock().await = Some(ip);
+            }
+            initial_ip_resolved = true;
+            false
+        } else {
+            true
+        };
+
+        let sleep_ms = match connect_ws_bearer_detailed(&endpoints.relay_url, &cfg.token).await {
             Ok(ws) => {
-                backoff_ms = 500;
+                eprintln!(
+                    "[relay] connected to {} (device_id={}, master_id={})",
+                    endpoints.relay_url, cfg.device_id, cfg.master_id
+                );
                 if let Some(ref mut upd) = updater {
                     match upd.on_healthy_connect(boot_started.elapsed()) {
                         Ok(RollbackAction::Committed) => {
                             eprintln!("[updater] pending_boot committed");
                         }
                         Ok(RollbackAction::RolledBack) => {
-                            eprintln!("[updater] 15s commit window missed; rolled back");
+                            eprintln!("[updater] commit window missed; rolled back");
                         }
-                        _ => {}
+                        Ok(RollbackAction::None) => {}
+                        Err(e) => {
+                            eprintln!(
+                                "[updater] warning: failed to process pending_boot on connect: {e}"
+                            );
+                        }
                     }
+                }
+
+                // Refresh observed public IP asynchronously on reconnects without holding WS idle.
+                if should_async_refresh_ip {
+                    let endpoints_ref = endpoints.clone();
+                    let token_ref = cfg.token.clone();
+                    let ip_slot = Arc::clone(&observed_public_ip);
+                    tokio::spawn(async move {
+                        if let Some(ip) = resolve_observed_ip(&endpoints_ref, &token_ref).await {
+                            *ip_slot.lock().await = Some(ip);
+                        }
+                    });
                 }
 
                 let (mut ws_sink, mut ws_stream) = ws.split();
-                if let Some(ip) = resolve_observed_ip(&endpoints, &cfg.token).await {
-                    *observed_public_ip.lock().await = Some(ip);
-                }
-                let policy_snap = policy.read().unwrap_or_else(|e| e.into_inner()).clone();
-                let mcp_summary = mcp_manager.catalog_summary().await;
-                let mut manifest = CapabilityProber::probe_with_mcp(
-                    &policy_snap,
-                    &cfg.device_id,
-                    cfg.relay_enabled,
-                    Some(&cfg.mqtt_bind),
-                    cfg.uart_device.as_deref(),
-                    Some(mcp_summary),
-                );
-                manifest.public_ip = observed_public_ip.lock().await.clone();
-                let init_master = active_master.lock().await.clone();
-                let manifest_msg = DeviceMessage {
-                    v: 1,
-                    kind: "manifest".to_string(),
-                    req_id: format!("manifest-{}", now_ms()),
-                    cluster_id: cfg.cluster_id.clone(),
-                    device_id: cfg.device_id.clone(),
-                    ts_ms: now_ms(),
-                    body: build_manifest_body(&manifest, cfg.enroll_id.as_deref()),
-                };
-                if let Err(e) =
-                    send_encrypted_frame(&mut ws_sink, &e2e_key, &cfg.device_id, &init_master, &manifest_msg)
-                        .await
-                {
-                    eprintln!("[relay] failed to send manifest: {e}");
-                }
+                let mut watchdog = LivenessWatchdog::new();
+                let session_epoch = file_transfers.current_epoch();
+                let disconnect_reason: String;
+                let mut close_code: Option<u16> = None;
+                let mut manifest_pending_retry = false;
+                let mut manifest_retry_sent_this_cycle = false;
 
-                // Flush offline ring buffer
-                {
-                    let mut ring = offline_ring.lock().await;
-                    while let Some((dst, msg)) = ring.pop_front() {
-                        if send_encrypted_frame(&mut ws_sink, &e2e_key, &cfg.device_id, &dst, &msg)
-                            .await
-                            .is_err()
-                        {
-                            ring.push_front((dst, msg));
-                            break;
+                'session: {
+                    let init_master = active_master.lock().await.clone();
+                    let manifest_msg = build_manifest_device_message(
+                        &cfg,
+                        &policy,
+                        &mcp_manager,
+                        &observed_public_ip,
+                    )
+                    .await;
+                    match send_encrypted_frame(
+                        &mut ws_sink,
+                        &e2e_key,
+                        &cfg.device_id,
+                        &init_master,
+                        &manifest_msg,
+                    )
+                    .await
+                    {
+                        Ok(()) => {}
+                        Err(SendFrameError::Transport(e)) => {
+                            disconnect_reason = format!("initial manifest send failed: {e}");
+                            break 'session;
+                        }
+                        Err(SendFrameError::Encode(e)) => {
+                            eprintln!("[relay] initial manifest encode error: {e}");
                         }
                     }
-                }
 
-                let mut hb_tick = tokio::time::interval_at(
-                    tokio::time::Instant::now() + Duration::from_secs(25),
-                    Duration::from_secs(25),
-                );
-                hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                let mut mcp_tick = tokio::time::interval_at(
-                    tokio::time::Instant::now() + Duration::from_secs(60),
-                    Duration::from_secs(60),
-                );
-                mcp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    // Flush offline ring buffer (drops unencodable poison pills; breaks immediately on transport error).
+                    if let Err(SendFrameError::Transport(e)) =
+                        drain_offline_ring(&mut ws_sink, &e2e_key, &cfg.device_id, &offline_ring)
+                            .await
+                    {
+                        disconnect_reason = format!("offline_ring drain write failed: {e}");
+                        break 'session;
+                    }
 
-                loop {
-                    tokio::select! {
-                        biased;
-                        Ok(plan) = &mut restart_rx => {
-                            mcp_reaper_handle.abort();
-                            mcp_manager.shutdown_all().await;
-                            file_transfers
-                                .fail_all_for_disconnect("agent restarting for self_update")
-                                .await;
-                            // Flush any queued rpc_resp frames before closing WebSocket.
-                            while let Ok((dst, msg)) = outbound_rx.try_recv() {
-                                let _ = send_encrypted_frame(&mut ws_sink, &e2e_key, &cfg.device_id, &dst, &msg).await;
+                    let mut hb_tick = tokio::time::interval_at(
+                        tokio::time::Instant::now() + Duration::from_secs(25),
+                        Duration::from_secs(25),
+                    );
+                    hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    let mut mcp_tick = tokio::time::interval_at(
+                        tokio::time::Instant::now() + Duration::from_secs(60),
+                        Duration::from_secs(60),
+                    );
+                    mcp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+                    loop {
+                        tokio::select! {
+                            res = &mut restart_rx, if restart_rx_open => {
+                                restart_rx_open = false;
+                                if let Ok(plan) = res {
+                                    drop(signal_handle);
+                                    mcp_manager.shutdown_all().await;
+                                    while outbound_file_rx.try_recv().is_ok() {}
+                                    file_transfers
+                                        .fail_all_for_disconnect("agent restarting for self_update")
+                                        .await;
+                                    while outbound_file_rx.try_recv().is_ok() {}
+                                    // Best-effort flush of queued rpc_resp frames before closing WebSocket.
+                                    while let Ok((dst, msg)) = outbound_rx.try_recv() {
+                                        if let Err(SendFrameError::Transport(e)) =
+                                            send_device_msg_with_fallback_timeout(
+                                                &mut ws_sink,
+                                                &e2e_key,
+                                                &cfg.device_id,
+                                                &dst,
+                                                &msg,
+                                                WS_SHUTDOWN_WRITE_TIMEOUT,
+                                            )
+                                            .await
+                                        {
+                                            eprintln!(
+                                                "[relay] aborting restart outbound drain on transport error: {e}"
+                                            );
+                                            break;
+                                        }
+                                    }
+                                    let _ = ws_send_with_timeout(
+                                        &mut ws_sink,
+                                        WsMessage::Close(None),
+                                        WS_SHUTDOWN_WRITE_TIMEOUT,
+                                    )
+                                    .await;
+                                    let _ = ws_flush_with_timeout(
+                                        &mut ws_sink,
+                                        WS_SHUTDOWN_WRITE_TIMEOUT,
+                                    )
+                                    .await;
+                                    drop(relay_bridge);
+                                    return Ok(AgentExit::Restart(plan));
+                                }
                             }
-                            let _ = ws_sink.send(WsMessage::Close(None)).await;
-                            let _ = ws_sink.flush().await;
-                            drop(relay_bridge);
-                            return Ok(AgentExit::Restart(plan));
-                        }
-                        _ = mcp_tick.tick() => {
-                            if let Some(changed) = mcp_manager.poll_catalog_changes().await {
+                            _ = mcp_tick.tick() => {
+                                // Run catalog polling in a non-overlapping spawned task so slow MCP
+                                // discovery never stalls the main WebSocket event loop.
+                                if mcp_poll_in_flight
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        AtomicOrdering::SeqCst,
+                                        AtomicOrdering::SeqCst,
+                                    )
+                                    .is_ok()
+                                {
+                                    let mcp = Arc::clone(&mcp_manager);
+                                    let master_ref = Arc::clone(&active_master);
+                                    let out_tx = outbound_tx.clone();
+                                    let in_flight = Arc::clone(&mcp_poll_in_flight);
+                                    let cluster_id = cfg.cluster_id.clone();
+                                    let device_id = cfg.device_id.clone();
+                                    tokio::spawn(async move {
+                                        struct ResetFlag(Arc<AtomicBool>);
+                                        impl Drop for ResetFlag {
+                                            fn drop(&mut self) {
+                                                self.0.store(false, AtomicOrdering::SeqCst);
+                                            }
+                                        }
+                                        let _reset = ResetFlag(in_flight);
+                                        if let Some(changed) = mcp.poll_catalog_changes().await {
+                                            let dst = master_ref.lock().await.clone();
+                                            let ev = DeviceMessage {
+                                                v: 1,
+                                                kind: "event".to_string(),
+                                                req_id: format!("mcp-evt-{}", now_ms()),
+                                                cluster_id,
+                                                device_id,
+                                                ts_ms: now_ms(),
+                                                body: json!({
+                                                    "event": "mcp.catalog_changed",
+                                                    "catalog_hash": changed.catalog_hash,
+                                                    "summary": changed.summary,
+                                                    "servers": changed.servers,
+                                                }),
+                                            };
+                                            let _ = out_tx.send((dst, ev)).await;
+                                        }
+                                    });
+                                }
+                            }
+                            _ = hb_tick.tick() => {
+                                let urgent_probe = match watchdog.evaluate_tick() {
+                                    WatchdogAction::Disconnect(reason) => {
+                                        eprintln!("[relay] {reason}");
+                                        disconnect_reason = reason;
+                                        break 'session;
+                                    }
+                                    WatchdogAction::ProbeUrgent {
+                                        wall_elapsed,
+                                        mono_elapsed,
+                                    } => {
+                                        eprintln!(
+                                            "[relay] detected clock jump / sleep-wake (wall_elapsed={:.1}s, mono_elapsed={:.1}s); probing urgently",
+                                            wall_elapsed.as_secs_f64(),
+                                            mono_elapsed.as_secs_f64()
+                                        );
+                                        true
+                                    }
+                                    WatchdogAction::Healthy => false,
+                                };
+
+                                let ping = RelayFrame {
+                                    flags: RelayFlags::Ping,
+                                    src: cfg.device_id.clone(),
+                                    dst: String::new(),
+                                    payload: Vec::new(),
+                                };
+                                match ping.encode() {
+                                    Ok(bytes) => {
+                                        if let Err(e) = ws_send_timeout(
+                                            &mut ws_sink,
+                                            WsMessage::Binary(bytes.into()),
+                                        )
+                                        .await
+                                        {
+                                            disconnect_reason = format!("relay ping send failed: {e}");
+                                            break 'session;
+                                        }
+                                        watchdog.mark_ping_sent(urgent_probe);
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[relay] ping encode error: {e}");
+                                    }
+                                }
+
                                 let dst = active_master.lock().await.clone();
-                                let ev = DeviceMessage {
+
+                                // If we resent `manifest` on the previous tick and saw no `ErrOffline`
+                                // since then, master received it; clear the retry flag.
+                                if manifest_retry_sent_this_cycle {
+                                    manifest_pending_retry = false;
+                                    manifest_retry_sent_this_cycle = false;
+                                }
+                                if manifest_pending_retry {
+                                    let retry_manifest = build_manifest_device_message(
+                                        &cfg,
+                                        &policy,
+                                        &mcp_manager,
+                                        &observed_public_ip,
+                                    )
+                                    .await;
+                                    match send_encrypted_frame(
+                                        &mut ws_sink,
+                                        &e2e_key,
+                                        &cfg.device_id,
+                                        &dst,
+                                        &retry_manifest,
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => {
+                                            eprintln!("[relay] resent manifest to '{dst}' after prior ErrOffline");
+                                            manifest_retry_sent_this_cycle = true;
+                                        }
+                                        Err(SendFrameError::Transport(e)) => {
+                                            disconnect_reason = format!("manifest retry send failed: {e}");
+                                            break 'session;
+                                        }
+                                        Err(SendFrameError::Encode(e)) => {
+                                            eprintln!("[relay] manifest retry encode error: {e}");
+                                        }
+                                    }
+                                }
+
+                                let current_ip = observed_public_ip.lock().await.clone();
+                                let mut hb_body = json!({
+                                    "status": "online",
+                                    "version": env!("CARGO_PKG_VERSION"),
+                                    "agent_version": env!("CARGO_PKG_VERSION"),
+                                });
+                                if let (Some(ip), Some(obj)) = (current_ip, hb_body.as_object_mut()) {
+                                    obj.insert("public_ip".to_string(), json!(ip));
+                                }
+                                let hb = DeviceMessage {
                                     v: 1,
-                                    kind: "event".to_string(),
-                                    req_id: format!("mcp-evt-{}", now_ms()),
+                                    kind: "heartbeat".to_string(),
+                                    req_id: format!("hb-{}", now_ms()),
                                     cluster_id: cfg.cluster_id.clone(),
                                     device_id: cfg.device_id.clone(),
                                     ts_ms: now_ms(),
-                                    body: json!({
-                                        "event": "mcp.catalog_changed",
-                                        "catalog_hash": changed.catalog_hash,
-                                        "summary": changed.summary,
-                                        "servers": changed.servers,
-                                    }),
+                                    body: hb_body,
                                 };
-                                if send_encrypted_frame(&mut ws_sink, &e2e_key, &cfg.device_id, &dst, &ev).await.is_err() {
-                                    push_ring(&offline_ring, (dst, ev)).await;
-                                    break;
+                                if let Err(SendFrameError::Transport(e)) = send_encrypted_frame(
+                                    &mut ws_sink,
+                                    &e2e_key,
+                                    &cfg.device_id,
+                                    &dst,
+                                    &hb,
+                                )
+                                .await
+                                {
+                                    disconnect_reason = format!("heartbeat send failed: {e}");
+                                    break 'session;
                                 }
                             }
-                        }
-                        _ = hb_tick.tick() => {
-                            let ping = RelayFrame {
-                                flags: RelayFlags::Ping,
-                                src: cfg.device_id.clone(),
-                                dst: String::new(),
-                                payload: Vec::new(),
-                            };
-                            if let Ok(bytes) = ping.encode() {
-                                if ws_sink.send(WsMessage::Binary(bytes.into())).await.is_err() {
-                                    break;
+                            Some((dst, msg)) = outbound_rx.recv() => {
+                                if let Err(SendFrameError::Transport(e)) = send_device_msg_with_fallback(
+                                    &mut ws_sink,
+                                    &e2e_key,
+                                    &cfg.device_id,
+                                    &dst,
+                                    &msg,
+                                )
+                                .await
+                                {
+                                    disconnect_reason = format!("outbound message send failed: {e}");
+                                    push_ring(&offline_ring, (dst, msg)).await;
+                                    break 'session;
                                 }
                             }
-                            let dst = active_master.lock().await.clone();
-                            let current_ip = observed_public_ip.lock().await.clone();
-                            let mut hb_body = json!({
-                                "status": "online",
-                                "version": env!("CARGO_PKG_VERSION"),
-                                "agent_version": env!("CARGO_PKG_VERSION"),
-                            });
-                            if let (Some(ip), Some(obj)) = (current_ip, hb_body.as_object_mut()) {
-                                obj.insert("public_ip".to_string(), json!(ip));
-                            }
-                            let hb = DeviceMessage {
-                                v: 1,
-                                kind: "heartbeat".to_string(),
-                                req_id: format!("hb-{}", now_ms()),
-                                cluster_id: cfg.cluster_id.clone(),
-                                device_id: cfg.device_id.clone(),
-                                ts_ms: now_ms(),
-                                body: hb_body,
-                            };
-                            if send_encrypted_frame(&mut ws_sink, &e2e_key, &cfg.device_id, &dst, &hb).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some((dst, msg)) = outbound_rx.recv() => {
-                            if send_encrypted_frame(&mut ws_sink, &e2e_key, &cfg.device_id, &dst, &msg).await.is_err() {
-                                push_ring(&offline_ring, (dst, msg)).await;
-                                break;
-                            }
-                        }
-                        incoming = ws_stream.next() => {
-                            match incoming {
-                                Some(Ok(WsMessage::Binary(bin))) => {
-                                    match RelayFrame::decode(&bin) {
-                                        Ok(frame) => {
-                                            match frame.flags {
-                                                RelayFlags::Ping => {
-                                                    let pong = RelayFrame {
-                                                        flags: RelayFlags::Pong,
-                                                        src: cfg.device_id.clone(),
-                                                        dst: frame.src,
-                                                        payload: frame.payload,
-                                                    };
-                                                    if let Ok(bytes) = pong.encode() {
-                                                        let _ = ws_sink.send(WsMessage::Binary(bytes.into())).await;
+                            incoming = ws_stream.next() => {
+                                match incoming {
+                                    Some(Ok(WsMessage::Binary(bin))) => {
+                                        match RelayFrame::decode(&bin) {
+                                            Ok(frame) => {
+                                                watchdog.record_rx();
+                                                match frame.flags {
+                                                    RelayFlags::Ping => {
+                                                        let pong = RelayFrame {
+                                                            flags: RelayFlags::Pong,
+                                                            src: cfg.device_id.clone(),
+                                                            dst: frame.src,
+                                                            payload: frame.payload,
+                                                        };
+                                                        if let Ok(bytes) = pong.encode() {
+                                                            if let Err(e) = ws_send_timeout(
+                                                                &mut ws_sink,
+                                                                WsMessage::Binary(bytes.into()),
+                                                            )
+                                                            .await
+                                                            {
+                                                                disconnect_reason = format!(
+                                                                    "relay pong send failed: {e}"
+                                                                );
+                                                                break 'session;
+                                                            }
+                                                        }
                                                     }
-                                                }
-                                                RelayFlags::Pong => {}
-                                                RelayFlags::ErrRate => {
-                                                    eprintln!("[relay] control error frame {:?} from '{}' -> '{}'", frame.flags, frame.src, frame.dst);
-                                                    file_transfers.notify_rate_limited().await;
-                                                }
-                                                RelayFlags::ErrOffline | RelayFlags::ErrSpoofed => {
-                                                    eprintln!("[relay] control error frame {:?} from '{}' -> '{}'", frame.flags, frame.src, frame.dst);
-                                                }
-                                                RelayFlags::Data => {
-                                                    match frame.payload.first().copied() {
-                                                        Some(FILE_ENVELOPE_VERSION) => {
-                                                            match open_file_frame(
-                                                                &e2e_key,
-                                                                &cfg.cluster_id,
-                                                                &frame.src,
-                                                                &cfg.device_id,
-                                                                &frame.payload,
-                                                            ) {
-                                                                Ok(file_frame) => {
-                                                                    if inbound_file_tx.send((frame.src, file_frame)).await.is_err() {
-                                                                        eprintln!("[relay] inbound file worker closed");
+                                                    RelayFlags::Pong => {}
+                                                    RelayFlags::ErrRate => {
+                                                        eprintln!(
+                                                            "[relay] control error frame {:?} from '{}' -> '{}'",
+                                                            frame.flags, frame.src, frame.dst
+                                                        );
+                                                        file_transfers.notify_rate_limited().await;
+                                                    }
+                                                    RelayFlags::ErrOffline => {
+                                                        let target_peer =
+                                                            String::from_utf8_lossy(&frame.payload);
+                                                        eprintln!(
+                                                            "[relay] control error frame ErrOffline from '{}' -> '{}' (target='{}')",
+                                                            frame.src, frame.dst, target_peer
+                                                        );
+                                                        let current_master =
+                                                            active_master.lock().await.clone();
+                                                        if err_offline_targets_master(
+                                                            &frame,
+                                                            &current_master,
+                                                            &cfg.master_id,
+                                                        ) {
+                                                            manifest_pending_retry = true;
+                                                            manifest_retry_sent_this_cycle = false;
+                                                        }
+                                                    }
+                                                    RelayFlags::ErrSpoofed => {
+                                                        eprintln!(
+                                                            "[relay] control error frame {:?} from '{}' -> '{}'",
+                                                            frame.flags, frame.src, frame.dst
+                                                        );
+                                                    }
+                                                    RelayFlags::Data => {
+                                                        match frame.payload.first().copied() {
+                                                            Some(FILE_ENVELOPE_VERSION) => {
+                                                                match open_file_frame(
+                                                                    &e2e_key,
+                                                                    &cfg.cluster_id,
+                                                                    &frame.src,
+                                                                    &cfg.device_id,
+                                                                    &frame.payload,
+                                                                ) {
+                                                                    Ok(file_frame) => {
+                                                                        match inbound_file_tx
+                                                                            .try_send((frame.src, file_frame))
+                                                                        {
+                                                                            Ok(()) => {}
+                                                                            Err(mpsc::error::TrySendError::Full((src, ff))) => {
+                                                                                eprintln!(
+                                                                                    "[relay] inbound file queue full (transfer_id={}); spawning bounded overflow waiter",
+                                                                                    ff.transfer_id
+                                                                                );
+                                                                                if let Ok(permit) = Arc::clone(&inbound_file_overflow_sem).try_acquire_owned() {
+                                                                                    let tx = inbound_file_tx.clone();
+                                                                                    tokio::spawn(async move {
+                                                                                        let _permit = permit;
+                                                                                        let _ = tokio::time::timeout(
+                                                                                            Duration::from_secs(5),
+                                                                                            tx.send((src, ff)),
+                                                                                        )
+                                                                                        .await;
+                                                                                    });
+                                                                                } else {
+                                                                                    eprintln!(
+                                                                                        "[relay] dropping overflow file frame (transfer_id={}) under heavy backpressure",
+                                                                                        ff.transfer_id
+                                                                                    );
+                                                                                }
+                                                                            }
+                                                                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                                                eprintln!("[relay] inbound file worker closed");
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    Err(e) => {
+                                                                        eprintln!(
+                                                                            "[relay] rejected 0xE3 file frame from '{}': {e}",
+                                                                            frame.src
+                                                                        );
                                                                     }
                                                                 }
-                                                                Err(e) => {
-                                                                    eprintln!("[relay] rejected 0xE3 file frame from '{}': {e}", frame.src);
+                                                            }
+                                                            Some(E2E_ENVELOPE_VERSION) => {
+                                                                match open_device_message(
+                                                                    &e2e_key,
+                                                                    &cfg.cluster_id,
+                                                                    &frame.src,
+                                                                    &cfg.device_id,
+                                                                    &frame.payload,
+                                                                ) {
+                                                                    Ok(msg) => {
+                                                                        {
+                                                                            let mut master_guard =
+                                                                                active_master.lock().await;
+                                                                            if should_update_active_master(
+                                                                                &frame.src,
+                                                                                &cfg.device_id,
+                                                                                &cfg.master_id,
+                                                                                &master_guard,
+                                                                                manifest_pending_retry,
+                                                                                &msg,
+                                                                            ) {
+                                                                                if *master_guard != frame.src {
+                                                                                    eprintln!(
+                                                                                        "[relay] active_master updated from '{}' to '{}' (kind={})",
+                                                                                        *master_guard, frame.src, msg.kind
+                                                                                    );
+                                                                                    *master_guard =
+                                                                                        frame.src.clone();
+                                                                                }
+                                                                                manifest_pending_retry = false;
+                                                                                manifest_retry_sent_this_cycle =
+                                                                                    false;
+                                                                            }
+                                                                        }
+                                                                        match Arc::clone(&msg_dispatch_sem)
+                                                                            .try_acquire_owned()
+                                                                        {
+                                                                            Ok(permit) => {
+                                                                                let cfg_c = cfg.clone();
+                                                                                let pol_c = Arc::clone(&policy);
+                                                                                let exec_c = Arc::clone(&executor);
+                                                                                let mcp_c = Arc::clone(&mcp_manager);
+                                                                                let ft_c = Arc::clone(&file_transfers);
+                                                                                let rb_c = relay_bridge.clone();
+                                                                                let ip_c = Arc::clone(&observed_public_ip);
+                                                                                let out_c = outbound_tx.clone();
+                                                                                let upd_c = Arc::clone(&updating_flag);
+                                                                                let rst_c = Arc::clone(&restart_slot);
+                                                                                let src_c = frame.src;
+                                                                                tokio::spawn(async move {
+                                                                                    let _permit = permit;
+                                                                                    handle_device_message(
+                                                                                        &cfg_c,
+                                                                                        &pol_c,
+                                                                                        &exec_c,
+                                                                                        &mcp_c,
+                                                                                        &ft_c,
+                                                                                        &rb_c,
+                                                                                        &ip_c,
+                                                                                        &out_c,
+                                                                                        &upd_c,
+                                                                                        &rst_c,
+                                                                                        &src_c,
+                                                                                        msg,
+                                                                                    )
+                                                                                    .await;
+                                                                                });
+                                                                            }
+                                                                            Err(_) => {
+                                                                                eprintln!(
+                                                                                    "[relay] device message concurrency limit ({MAX_CONCURRENT_DEVICE_MSG_HANDLERS}) reached; rejecting req_id={}",
+                                                                                    msg.req_id
+                                                                                );
+                                                                                if msg.kind == "rpc_req" {
+                                                                                    let busy_resp = DeviceMessage {
+                                                                                        v: 1,
+                                                                                        kind: "rpc_resp".to_string(),
+                                                                                        req_id: msg.req_id,
+                                                                                        cluster_id: cfg.cluster_id.clone(),
+                                                                                        device_id: cfg.device_id.clone(),
+                                                                                        ts_ms: now_ms(),
+                                                                                        body: json!({
+                                                                                            "ok": false,
+                                                                                            "error": "agent busy: too many concurrent requests",
+                                                                                        }),
+                                                                                    };
+                                                                                    let _ = outbound_tx
+                                                                                        .try_send((frame.src, busy_resp));
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    Err(e) => {
+                                                                        eprintln!(
+                                                                            "[relay] rejected E2E frame from '{}': {e}",
+                                                                            frame.src
+                                                                        );
+                                                                    }
                                                                 }
                                                             }
-                                                        }
-                                                        Some(E2E_ENVELOPE_VERSION) => {
-                                                            match open_device_message(
-                                                                &e2e_key,
-                                                                &cfg.cluster_id,
-                                                                &frame.src,
-                                                                &cfg.device_id,
-                                                                &frame.payload,
-                                                            ) {
-                                                                Ok(msg) => {
-                                                                    *active_master.lock().await = frame.src.clone();
-                                                                    handle_device_message(
-                                                                        &cfg,
-                                                                        &policy,
-                                                                        &executor,
-                                                                        &mcp_manager,
-                                                                        &file_transfers,
-                                                                        &relay_bridge,
-                                                                        &observed_public_ip,
-                                                                        &outbound_tx,
-                                                                        &updating_flag,
-                                                                        &restart_slot,
-                                                                        &frame.src,
-                                                                        msg,
-                                                                    ).await;
-                                                                }
-                                                                Err(e) => {
-                                                                    eprintln!("[relay] rejected E2E frame from '{}': {e}", frame.src);
-                                                                }
+                                                            other => {
+                                                                eprintln!(
+                                                                    "[relay] unsupported E2E payload version {:?} from '{}'",
+                                                                    other, frame.src
+                                                                );
                                                             }
-                                                        }
-                                                        other => {
-                                                            eprintln!("[relay] unsupported E2E payload version {:?} from '{}'", other, frame.src);
                                                         }
                                                     }
                                                 }
                                             }
+                                            Err(e) => eprintln!("[relay] malformed binary frame: {e}"),
                                         }
-                                        Err(e) => eprintln!("[relay] malformed binary frame: {e}"),
+                                    }
+                                    Some(Ok(WsMessage::Ping(_))) => {
+                                        // tungstenite automatically enqueues a Pong reply on read;
+                                        // flushing delivers it once cleanly without duplicating Pong.
+                                        watchdog.record_rx();
+                                        if let Err(e) = ws_flush_timeout(&mut ws_sink).await {
+                                            disconnect_reason = format!("ws pong flush failed: {e}");
+                                            break 'session;
+                                        }
+                                    }
+                                    Some(Ok(WsMessage::Pong(_))) => {
+                                        watchdog.record_rx();
+                                    }
+                                    Some(Ok(WsMessage::Close(cf))) => {
+                                        if let Some(frame) = cf {
+                                            let code: u16 = frame.code.into();
+                                            close_code = Some(code);
+                                            disconnect_reason = format!(
+                                                "ws close code={code} reason={:?}",
+                                                frame.reason.as_str()
+                                            );
+                                            if code == DUPLICATE_INSTANCE_CLOSE_CODE {
+                                                eprintln!(
+                                                    "[relay] WARNING: closed with code 4001 (replaced by newer connection for device_id={}); duplicate agent instance suspected — enforcing >=15s backoff",
+                                                    cfg.device_id
+                                                );
+                                            }
+                                        } else {
+                                            disconnect_reason = "ws close (no close frame)".to_string();
+                                        }
+                                        break 'session;
+                                    }
+                                    Some(Err(e)) => {
+                                        disconnect_reason = format!("ws read error: {e}");
+                                        break 'session;
+                                    }
+                                    None => {
+                                        disconnect_reason = "ws stream ended (EOF)".to_string();
+                                        break 'session;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Some(out_file) = outbound_file_rx.recv() => {
+                                // Ignore stale frames emitted by tasks from a previous WebSocket epoch.
+                                if out_file.epoch != session_epoch {
+                                    continue;
+                                }
+                                match send_encrypted_file_frame(
+                                    &mut ws_sink,
+                                    &e2e_key,
+                                    &cfg.cluster_id,
+                                    &cfg.device_id,
+                                    &out_file.dst,
+                                    &out_file.frame,
+                                )
+                                .await
+                                {
+                                    Ok(()) => {}
+                                    Err(SendFrameError::Encode(e)) => {
+                                        eprintln!(
+                                            "[relay] dropping unencodable file frame (transfer_id={}): {e}",
+                                            out_file.frame.transfer_id
+                                        );
+                                    }
+                                    Err(SendFrameError::Transport(e)) => {
+                                        disconnect_reason = format!("outbound file frame send failed: {e}");
+                                        break 'session;
                                     }
                                 }
-                                Some(Ok(WsMessage::Ping(p))) => {
-                                    let _ = ws_sink.send(WsMessage::Pong(p)).await;
-                                }
-                                Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => {
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                        Some(out_file) = outbound_file_rx.recv() => {
-                            if send_encrypted_file_frame(
-                                &mut ws_sink,
-                                &e2e_key,
-                                &cfg.cluster_id,
-                                &cfg.device_id,
-                                &out_file.dst,
-                                &out_file.frame,
-                            ).await.is_err() {
-                                break;
                             }
                         }
                     }
                 }
-                // Abort in-flight file transfer handles cleanly when WS disconnects and drain stale frames.
+
+                // Drain outbound_file_rx BEFORE and AFTER fail_all_for_disconnect so any in-flight
+                // file task blocked on outbound_file_tx is unblocked immediately and stale frames are dropped.
+                while outbound_file_rx.try_recv().is_ok() {}
                 file_transfers
                     .fail_all_for_disconnect("relay websocket disconnected")
                     .await;
                 while outbound_file_rx.try_recv().is_ok() {}
+
+                let session_duration = watchdog.connected_duration();
+                let base_delay_ms = backoff.next_delay_ms(DisconnectOutcome::SessionEnded {
+                    duration: session_duration,
+                    close_code,
+                });
+                let delay_ms = compute_reconnect_sleep_ms(base_delay_ms, close_code);
+                eprintln!(
+                    "[relay] disconnected ({disconnect_reason}); session_duration={:.1}s, reconnecting in {delay_ms}ms",
+                    session_duration.as_secs_f64()
+                );
+                delay_ms
             }
             Err(e) => {
-                eprintln!("[relay] connect error: {e}; retrying in {backoff_ms}ms");
+                let is_auth = e.is_auth_error();
+                let base_delay_ms = backoff.next_delay_ms(DisconnectOutcome::ConnectFailed {
+                    is_auth_error: is_auth,
+                });
+                let delay_ms = compute_reconnect_sleep_ms(base_delay_ms, None);
+                if is_auth {
+                    eprintln!(
+                        "[relay] AUTH ERROR (HTTP {}): {}; check token/enrollment; retrying in {delay_ms}ms",
+                        e.http_status.unwrap_or(0),
+                        e.message
+                    );
+                } else {
+                    eprintln!("[relay] connect error: {}; retrying in {delay_ms}ms", e.message);
+                }
+                delay_ms
             }
-        }
+        };
 
         // Drain outbound channel into ring buffer while offline
         while let Ok(item) = outbound_rx.try_recv() {
             push_ring(&offline_ring, item).await;
         }
-        if let Ok(plan) = restart_rx.try_recv() {
-            mcp_reaper_handle.abort();
-            mcp_manager.shutdown_all().await;
-            drop(relay_bridge);
-            return Ok(AgentExit::Restart(plan));
+        if restart_rx_open {
+            match restart_rx.try_recv() {
+                Ok(plan) => {
+                    drop(signal_handle);
+                    mcp_manager.shutdown_all().await;
+                    drop(relay_bridge);
+                    return Ok(AgentExit::Restart(plan));
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    restart_rx_open = false;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
         }
         tokio::select! {
-            Ok(plan) = &mut restart_rx => {
-                mcp_reaper_handle.abort();
-                mcp_manager.shutdown_all().await;
-                drop(relay_bridge);
-                return Ok(AgentExit::Restart(plan));
+            res = &mut restart_rx, if restart_rx_open => {
+                restart_rx_open = false;
+                if let Ok(plan) = res {
+                    drop(signal_handle);
+                    mcp_manager.shutdown_all().await;
+                    drop(relay_bridge);
+                    return Ok(AgentExit::Restart(plan));
+                }
             }
-            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
         }
-        backoff_ms = (backoff_ms * 2).min(15_000);
     }
 }
 
@@ -1332,74 +2218,57 @@ async fn handle_device_message(
                 return;
             }
             if is_mcp_rpc_method(&method) {
-                let mcp = Arc::clone(mcp_manager);
-                let out = outbound_tx.clone();
-                let cluster_id = cfg.cluster_id.clone();
-                let device_id = cfg.device_id.clone();
-                let dst = src_node.to_string();
-                let req_id = msg.req_id.clone();
-                let is_set_policy = matches!(method.as_str(), "mcp.server.set_policy" | "mcp_set_policy");
-
-                tokio::spawn(async move {
-                    let res = mcp.dispatch_rpc(&method, &params, timeout_ms).await;
-                    let ok_flag = res.is_ok();
-                    let body = match res {
-                        Ok(result) => json!({ "ok": true, "result": result }),
-                        Err(error) => json!({ "ok": false, "error": error }),
-                    };
-                    let resp = DeviceMessage {
-                        v: 1,
-                        kind: "rpc_resp".to_string(),
-                        req_id,
-                        cluster_id: cluster_id.clone(),
-                        device_id: device_id.clone(),
-                        ts_ms: now_ms(),
-                        body,
-                    };
-                    let _ = out.send((dst.clone(), resp)).await;
-
-                    if is_set_policy && ok_flag {
-                        let changed = mcp.build_catalog_changed_event().await;
-                        let ev = DeviceMessage {
-                            v: 1,
-                            kind: "event".to_string(),
-                            req_id: format!("mcp-evt-{}", now_ms()),
-                            cluster_id,
-                            device_id,
-                            ts_ms: now_ms(),
-                            body: json!({
-                                "event": "mcp.catalog_changed",
-                                "catalog_hash": changed.catalog_hash,
-                                "summary": changed.summary,
-                                "servers": changed.servers,
-                            }),
-                        };
-                        let _ = out.send((dst, ev)).await;
-                    }
-                });
-                return;
-            }
-
-            let exec = Arc::clone(executor);
-            let out = outbound_tx.clone();
-            let cluster_id = cfg.cluster_id.clone();
-            let device_id = cfg.device_id.clone();
-            let dst = src_node.to_string();
-            let req_id = msg.req_id.clone();
-
-            tokio::spawn(async move {
-                let body = exec.dispatch(&method, &params, timeout_ms).await;
+                let is_set_policy =
+                    matches!(method.as_str(), "mcp.server.set_policy" | "mcp_set_policy");
+                let res = mcp_manager.dispatch_rpc(&method, &params, timeout_ms).await;
+                let ok_flag = res.is_ok();
+                let body = match res {
+                    Ok(result) => json!({ "ok": true, "result": result }),
+                    Err(error) => json!({ "ok": false, "error": error }),
+                };
                 let resp = DeviceMessage {
                     v: 1,
                     kind: "rpc_resp".to_string(),
-                    req_id,
-                    cluster_id,
-                    device_id,
+                    req_id: msg.req_id,
+                    cluster_id: cfg.cluster_id.clone(),
+                    device_id: cfg.device_id.clone(),
                     ts_ms: now_ms(),
                     body,
                 };
-                let _ = out.send((dst, resp)).await;
-            });
+                let _ = outbound_tx.send((src_node.to_string(), resp)).await;
+
+                if is_set_policy && ok_flag {
+                    let changed = mcp_manager.build_catalog_changed_event().await;
+                    let ev = DeviceMessage {
+                        v: 1,
+                        kind: "event".to_string(),
+                        req_id: format!("mcp-evt-{}", now_ms()),
+                        cluster_id: cfg.cluster_id.clone(),
+                        device_id: cfg.device_id.clone(),
+                        ts_ms: now_ms(),
+                        body: json!({
+                            "event": "mcp.catalog_changed",
+                            "catalog_hash": changed.catalog_hash,
+                            "summary": changed.summary,
+                            "servers": changed.servers,
+                        }),
+                    };
+                    let _ = outbound_tx.send((src_node.to_string(), ev)).await;
+                }
+                return;
+            }
+
+            let body = executor.dispatch(&method, &params, timeout_ms).await;
+            let resp = DeviceMessage {
+                v: 1,
+                kind: "rpc_resp".to_string(),
+                req_id: msg.req_id,
+                cluster_id: cfg.cluster_id.clone(),
+                device_id: cfg.device_id.clone(),
+                ts_ms: now_ms(),
+                body,
+            };
+            let _ = outbound_tx.send((src_node.to_string(), resp)).await;
         }
         "relay_envelope" => {
             if let Some(ref bridge) = relay_bridge {
@@ -1424,106 +2293,300 @@ async fn run_signal_loop(
     endpoints: RelayEndpoints,
     observed_public_ip: Arc<Mutex<Option<String>>>,
 ) {
-    let mut backoff_ms = 1000u64;
+    let mut backoff = ReconnectBackoff::new(SIGNAL_BASE_BACKOFF_MS, SIGNAL_MAX_BACKOFF_MS);
+    let udp_punch_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_PUNCHES));
     loop {
-        let stun_servers = match fetch_bootstrap(&endpoints.bootstrap_url, &cfg.token).await {
-            Ok(b) => {
+        let stun_servers = match tokio::time::timeout(
+            OBSERVED_IP_TIMEOUT,
+            fetch_bootstrap(&endpoints.bootstrap_url, &cfg.token),
+        )
+        .await
+        {
+            Ok(Ok(b)) => {
                 if let Some(ip) = clean_ip(b.observed_ip.as_deref()) {
                     *observed_public_ip.lock().await = Some(ip);
                 }
                 b.stun_servers
             }
-            Err(_) => Vec::new(),
+            _ => Vec::new(),
         };
 
-        if let Ok(mut ws) = connect_ws_bearer(&endpoints.signal_url, &cfg.token).await {
-            backoff_ms = 1000;
-            let mut public_addr: Option<String> = None;
-            if let Some(stun_srv) = stun_servers.first() {
-                if let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await {
-                    if let Ok(addr) = stun_probe(&sock, stun_srv, Duration::from_millis(1500)).await {
-                        let ip_str = addr.ip().to_string();
-                        {
-                            let mut guard = observed_public_ip.lock().await;
-                            if guard.is_none() {
-                                *guard = Some(ip_str);
-                            }
+        // Run optional STUN probe BEFORE opening /v1/signal WS so we don't hold the WS idle.
+        let mut public_addr: Option<String> = None;
+        if let Some(stun_srv) = stun_servers.first() {
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await {
+                if let Ok(addr) = stun_probe(&sock, stun_srv, Duration::from_millis(1500)).await {
+                    let ip_str = addr.ip().to_string();
+                    {
+                        let mut guard = observed_public_ip.lock().await;
+                        if guard.is_none() {
+                            *guard = Some(ip_str);
                         }
-                        public_addr = Some(addr.to_string());
                     }
+                    public_addr = Some(addr.to_string());
                 }
             }
+        }
 
-            let reg = SignalMessage {
-                cluster_id: Some(cfg.cluster_id.clone()),
-                node_id: Some(cfg.device_id.clone()),
-                tier: Some("os".to_string()),
-                addr: public_addr.clone(),
-                ts_ms: Some(now_ms()),
-                ..SignalMessage::new("register")
-            };
-            let _ = ws
-                .send(WsMessage::Text(serde_json::to_string(&reg).unwrap().into()))
-                .await;
+        let sleep_ms = match connect_ws_bearer_detailed(&endpoints.signal_url, &cfg.token).await {
+            Ok(ws) => {
+                eprintln!(
+                    "[signal] connected to {} (device_id={})",
+                    endpoints.signal_url, cfg.device_id
+                );
+                let (mut ws_sink, mut ws_stream) = ws.split();
+                let mut watchdog = LivenessWatchdog::new();
+                let disconnect_reason: String;
+                let mut close_code: Option<u16> = None;
 
-            let mut hb = tokio::time::interval(Duration::from_secs(30));
-            loop {
-                tokio::select! {
-                    _ = hb.tick() => {
-                        let msg = SignalMessage {
-                            cluster_id: Some(cfg.cluster_id.clone()),
-                            node_id: Some(cfg.device_id.clone()),
-                            ts_ms: Some(now_ms()),
-                            ..SignalMessage::new("heartbeat")
-                        };
-                        if ws.send(WsMessage::Text(serde_json::to_string(&msg).unwrap().into())).await.is_err() {
-                            break;
-                        }
+                let (sig_out_tx, mut sig_out_rx) = mpsc::channel::<SignalMessage>(32);
+
+                'signal_session: {
+                    let reg = SignalMessage {
+                        cluster_id: Some(cfg.cluster_id.clone()),
+                        node_id: Some(cfg.device_id.clone()),
+                        tier: Some("os".to_string()),
+                        addr: public_addr.clone(),
+                        ts_ms: Some(now_ms()),
+                        ..SignalMessage::new("register")
+                    };
+                    if let Err(e) = ws_send_timeout(
+                        &mut ws_sink,
+                        WsMessage::Text(serde_json::to_string(&reg).unwrap().into()),
+                    )
+                    .await
+                    {
+                        disconnect_reason = format!("signal register send failed: {e}");
+                        break 'signal_session;
                     }
-                    incoming = ws.next() => {
-                        match incoming {
-                            Some(Ok(WsMessage::Text(txt))) => {
-                                if let Ok(sig) = serde_json::from_str::<SignalMessage>(&txt) {
-                                    if matches!(sig.msg_type.as_str(), "p2p_offer" | "p2p_punch") {
-                                        if let (Some(peer_id), Some(addr_str)) = (sig.from.as_deref(), sig.addr.as_deref()) {
-                                            if let Ok(peer_addr) = addr_str.parse::<SocketAddr>() {
-                                                let cluster = cfg.cluster_id.clone();
-                                                let local_id = cfg.device_id.clone();
-                                                let peer = peer_id.to_string();
-                                                if let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await {
-                                                    let punch = udp_punch_peer(
-                                                        &sock,
-                                                        peer_addr,
-                                                        &cluster,
-                                                        &local_id,
-                                                        &peer,
-                                                        Duration::from_millis(2500),
-                                                    ).await;
-                                                    if punch.is_err() {
-                                                        let fb = SignalMessage {
-                                                            cluster_id: Some(cluster),
-                                                            from: Some(local_id),
-                                                            to: Some(peer),
-                                                            ..SignalMessage::new("relay_fallback")
-                                                        };
-                                                        let _ = ws.send(WsMessage::Text(serde_json::to_string(&fb).unwrap().into())).await;
+
+                    let mut hb = tokio::time::interval_at(
+                        tokio::time::Instant::now() + Duration::from_secs(30),
+                        Duration::from_secs(30),
+                    );
+                    hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+                    loop {
+                        tokio::select! {
+                            _ = hb.tick() => {
+                                let urgent_probe = match watchdog.evaluate_tick() {
+                                    WatchdogAction::Disconnect(reason) => {
+                                        eprintln!("[signal] {reason}");
+                                        disconnect_reason = reason;
+                                        break 'signal_session;
+                                    }
+                                    WatchdogAction::ProbeUrgent {
+                                        wall_elapsed,
+                                        mono_elapsed,
+                                    } => {
+                                        eprintln!(
+                                            "[signal] detected clock jump / sleep-wake (wall_elapsed={:.1}s, mono_elapsed={:.1}s); probing urgently",
+                                            wall_elapsed.as_secs_f64(),
+                                            mono_elapsed.as_secs_f64()
+                                        );
+                                        true
+                                    }
+                                    WatchdogAction::Healthy => false,
+                                };
+                                let msg = SignalMessage {
+                                    cluster_id: Some(cfg.cluster_id.clone()),
+                                    node_id: Some(cfg.device_id.clone()),
+                                    ts_ms: Some(now_ms()),
+                                    ..SignalMessage::new("heartbeat")
+                                };
+                                if let Err(e) = ws_send_timeout(
+                                    &mut ws_sink,
+                                    WsMessage::Text(serde_json::to_string(&msg).unwrap().into()),
+                                )
+                                .await
+                                {
+                                    disconnect_reason = format!("signal heartbeat send failed: {e}");
+                                    break 'signal_session;
+                                }
+                                watchdog.mark_ping_sent(urgent_probe);
+                            }
+                            Some(out_msg) = sig_out_rx.recv() => {
+                                if let Err(e) = ws_send_timeout(
+                                    &mut ws_sink,
+                                    WsMessage::Text(serde_json::to_string(&out_msg).unwrap().into()),
+                                )
+                                .await
+                                {
+                                    disconnect_reason = format!("signal outbound send failed: {e}");
+                                    break 'signal_session;
+                                }
+                            }
+                            incoming = ws_stream.next() => {
+                                match incoming {
+                                    Some(Ok(WsMessage::Text(txt))) => {
+                                        watchdog.record_rx();
+                                        if let Ok(sig) = serde_json::from_str::<SignalMessage>(&txt) {
+                                            if matches!(sig.msg_type.as_str(), "p2p_offer" | "p2p_punch") {
+                                                if let (Some(peer_id), Some(addr_str)) =
+                                                    (sig.from.as_deref(), sig.addr.as_deref())
+                                                {
+                                                    if let Ok(peer_addr) = addr_str.parse::<SocketAddr>() {
+                                                        match Arc::clone(&udp_punch_sem).try_acquire_owned() {
+                                                            Ok(permit) => {
+                                                                let cluster = cfg.cluster_id.clone();
+                                                                let local_id = cfg.device_id.clone();
+                                                                let peer = peer_id.to_string();
+                                                                let out_tx = sig_out_tx.clone();
+                                                                // Spawn bounded UDP hole punching so it never blocks signal loop for 2.5s.
+                                                                tokio::spawn(async move {
+                                                                    let _permit = permit;
+                                                                    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await {
+                                                                        let punch = udp_punch_peer(
+                                                                            &sock,
+                                                                            peer_addr,
+                                                                            &cluster,
+                                                                            &local_id,
+                                                                            &peer,
+                                                                            Duration::from_millis(2500),
+                                                                        )
+                                                                        .await;
+                                                                        if punch.is_err() {
+                                                                            let fb = SignalMessage {
+                                                                                cluster_id: Some(cluster),
+                                                                                from: Some(local_id),
+                                                                                to: Some(peer),
+                                                                                ..SignalMessage::new("relay_fallback")
+                                                                            };
+                                                                            let _ = out_tx.send(fb).await;
+                                                                        }
+                                                                    }
+                                                                });
+                                                            }
+                                                            Err(_) => {
+                                                                eprintln!(
+                                                                    "[signal] UDP punch concurrency limit ({MAX_CONCURRENT_UDP_PUNCHES}) reached; dropping punch for peer '{peer_id}'"
+                                                                );
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
                                     }
+                                    Some(Ok(WsMessage::Ping(_))) => {
+                                        watchdog.record_rx();
+                                        if let Err(e) = ws_flush_timeout(&mut ws_sink).await {
+                                            disconnect_reason = format!("signal pong flush failed: {e}");
+                                            break 'signal_session;
+                                        }
+                                    }
+                                    Some(Ok(WsMessage::Pong(_))) => {
+                                        watchdog.record_rx();
+                                    }
+                                    Some(Ok(WsMessage::Close(cf))) => {
+                                        if let Some(frame) = cf {
+                                            let code: u16 = frame.code.into();
+                                            close_code = Some(code);
+                                            disconnect_reason = format!(
+                                                "ws close code={code} reason={:?}",
+                                                frame.reason.as_str()
+                                            );
+                                            if code == DUPLICATE_INSTANCE_CLOSE_CODE {
+                                                eprintln!(
+                                                    "[signal] WARNING: closed with code 4001 (replaced by newer connection for device_id={}); enforcing >=15s backoff",
+                                                    cfg.device_id
+                                                );
+                                            }
+                                        } else {
+                                            disconnect_reason = "ws close (no close frame)".to_string();
+                                        }
+                                        break 'signal_session;
+                                    }
+                                    Some(Err(e)) => {
+                                        disconnect_reason = format!("ws read error: {e}");
+                                        break 'signal_session;
+                                    }
+                                    None => {
+                                        disconnect_reason = "ws stream ended (EOF)".to_string();
+                                        break 'signal_session;
+                                    }
+                                    _ => {}
                                 }
                             }
-                            Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
-                            _ => {}
                         }
                     }
                 }
+
+                let session_duration = watchdog.connected_duration();
+                let base_delay_ms = backoff.next_delay_ms(DisconnectOutcome::SessionEnded {
+                    duration: session_duration,
+                    close_code,
+                });
+                let delay_ms = compute_reconnect_sleep_ms(base_delay_ms, close_code);
+                eprintln!(
+                    "[signal] disconnected ({disconnect_reason}); session_duration={:.1}s, reconnecting in {delay_ms}ms",
+                    session_duration.as_secs_f64()
+                );
+                delay_ms
             }
-        }
-        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-        backoff_ms = (backoff_ms * 2).min(30_000);
+            Err(e) => {
+                let is_auth = e.is_auth_error();
+                let base_delay_ms = backoff.next_delay_ms(DisconnectOutcome::ConnectFailed {
+                    is_auth_error: is_auth,
+                });
+                let delay_ms = compute_reconnect_sleep_ms(base_delay_ms, None);
+                if is_auth {
+                    eprintln!(
+                        "[signal] AUTH ERROR (HTTP {}): {}; retrying in {delay_ms}ms",
+                        e.http_status.unwrap_or(0),
+                        e.message
+                    );
+                } else {
+                    eprintln!("[signal] connect error: {}; retrying in {delay_ms}ms", e.message);
+                }
+                delay_ms
+            }
+        };
+
+        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
     }
+}
+
+pub(crate) fn encode_encrypted_device_frame(
+    e2e_key: &[u8; 32],
+    src_id: &str,
+    dst_id: &str,
+    msg: &DeviceMessage,
+) -> Result<Vec<u8>, SendFrameError> {
+    let sealed = seal_device_message(e2e_key, src_id, dst_id, msg)
+        .map_err(SendFrameError::Encode)?;
+    let frame = RelayFrame {
+        flags: RelayFlags::Data,
+        src: src_id.to_string(),
+        dst: dst_id.to_string(),
+        payload: sealed,
+    };
+    let wire_len = frame.encoded_len();
+    if frame.payload.len() > MAX_RELAY_PAYLOAD_LEN || wire_len > MAX_SAFE_RELAY_WIRE_BYTES {
+        return Err(SendFrameError::Encode(format!(
+            "encoded frame size {wire_len} bytes exceeds safe wire limit {MAX_SAFE_RELAY_WIRE_BYTES} bytes (kind={}, req_id={})",
+            msg.kind, msg.req_id
+        )));
+    }
+    frame.encode().map_err(SendFrameError::Encode)
+}
+
+async fn send_encrypted_frame_with_timeout<S>(
+    ws_sink: &mut S,
+    e2e_key: &[u8; 32],
+    src_id: &str,
+    dst_id: &str,
+    msg: &DeviceMessage,
+    timeout: Duration,
+) -> Result<(), SendFrameError>
+where
+    S: SinkExt<WsMessage> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    let wire = encode_encrypted_device_frame(e2e_key, src_id, dst_id, msg)?;
+    ws_send_with_timeout(ws_sink, WsMessage::Binary(wire.into()), timeout)
+        .await
+        .map_err(SendFrameError::Transport)
 }
 
 async fn send_encrypted_frame<S>(
@@ -1532,23 +2595,110 @@ async fn send_encrypted_frame<S>(
     src_id: &str,
     dst_id: &str,
     msg: &DeviceMessage,
-) -> Result<(), String>
+) -> Result<(), SendFrameError>
 where
     S: SinkExt<WsMessage> + Unpin,
     S::Error: std::fmt::Display,
 {
-    let sealed = seal_device_message(e2e_key, src_id, dst_id, msg)?;
-    let frame = RelayFrame {
-        flags: RelayFlags::Data,
-        src: src_id.to_string(),
-        dst: dst_id.to_string(),
-        payload: sealed,
-    };
-    let wire = frame.encode()?;
-    ws_sink
-        .send(WsMessage::Binary(wire.into()))
+    send_encrypted_frame_with_timeout(ws_sink, e2e_key, src_id, dst_id, msg, WS_WRITE_TIMEOUT)
         .await
-        .map_err(|e| format!("WS send error: {e}"))
+}
+
+async fn send_device_msg_with_fallback_timeout<S>(
+    ws_sink: &mut S,
+    e2e_key: &[u8; 32],
+    src_id: &str,
+    dst_id: &str,
+    msg: &DeviceMessage,
+    timeout: Duration,
+) -> Result<(), SendFrameError>
+where
+    S: SinkExt<WsMessage> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    match send_encrypted_frame_with_timeout(ws_sink, e2e_key, src_id, dst_id, msg, timeout).await {
+        Ok(()) => Ok(()),
+        Err(SendFrameError::Encode(err)) => {
+            eprintln!(
+                "[relay] dropping unencodable/oversize frame (kind={}, req_id={}, dst={}): {err}",
+                msg.kind, msg.req_id, dst_id
+            );
+            if msg.kind == "rpc_resp" {
+                let fallback = DeviceMessage {
+                    v: 1,
+                    kind: "rpc_resp".to_string(),
+                    req_id: msg.req_id.clone(),
+                    cluster_id: msg.cluster_id.clone(),
+                    device_id: msg.device_id.clone(),
+                    ts_ms: now_ms(),
+                    body: json!({
+                        "ok": false,
+                        "error": format!(
+                            "RPC response exceeded relay wire frame limit ({MAX_SAFE_RELAY_WIRE_BYTES} bytes): {err}"
+                        ),
+                    }),
+                };
+                match send_encrypted_frame_with_timeout(
+                    ws_sink, e2e_key, src_id, dst_id, &fallback, timeout,
+                )
+                .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(SendFrameError::Encode(e2)) => {
+                        eprintln!("[relay] fallback rpc_resp encode failed: {e2}");
+                        Ok(())
+                    }
+                    Err(SendFrameError::Transport(t)) => Err(SendFrameError::Transport(t)),
+                }
+            } else {
+                Ok(())
+            }
+        }
+        Err(SendFrameError::Transport(t)) => Err(SendFrameError::Transport(t)),
+    }
+}
+
+async fn send_device_msg_with_fallback<S>(
+    ws_sink: &mut S,
+    e2e_key: &[u8; 32],
+    src_id: &str,
+    dst_id: &str,
+    msg: &DeviceMessage,
+) -> Result<(), SendFrameError>
+where
+    S: SinkExt<WsMessage> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    send_device_msg_with_fallback_timeout(ws_sink, e2e_key, src_id, dst_id, msg, WS_WRITE_TIMEOUT)
+        .await
+}
+
+async fn drain_offline_ring<S>(
+    ws_sink: &mut S,
+    e2e_key: &[u8; 32],
+    src_id: &str,
+    offline_ring: &Arc<Mutex<VecDeque<(String, DeviceMessage)>>>,
+) -> Result<(), SendFrameError>
+where
+    S: SinkExt<WsMessage> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    loop {
+        let next_item = {
+            let mut ring = offline_ring.lock().await;
+            ring.pop_front()
+        };
+        let Some((dst, msg)) = next_item else {
+            return Ok(());
+        };
+        if let Err(SendFrameError::Transport(err)) =
+            send_device_msg_with_fallback(ws_sink, e2e_key, src_id, &dst, &msg).await
+        {
+            let mut ring = offline_ring.lock().await;
+            ring.push_front((dst, msg));
+            return Err(SendFrameError::Transport(err));
+        }
+    }
 }
 
 async fn send_encrypted_file_frame<S>(
@@ -1558,23 +2708,29 @@ async fn send_encrypted_file_frame<S>(
     src_id: &str,
     dst_id: &str,
     file_frame: &FileFrame,
-) -> Result<(), String>
+) -> Result<(), SendFrameError>
 where
     S: SinkExt<WsMessage> + Unpin,
     S::Error: std::fmt::Display,
 {
-    let sealed = seal_file_frame(e2e_key, cluster_id, src_id, dst_id, file_frame)?;
+    let sealed = seal_file_frame(e2e_key, cluster_id, src_id, dst_id, file_frame)
+        .map_err(SendFrameError::Encode)?;
     let frame = RelayFrame {
         flags: RelayFlags::Data,
         src: src_id.to_string(),
         dst: dst_id.to_string(),
         payload: sealed,
     };
-    let wire = frame.encode()?;
-    ws_sink
-        .send(WsMessage::Binary(wire.into()))
+    let wire_len = frame.encoded_len();
+    if frame.payload.len() > MAX_RELAY_PAYLOAD_LEN || wire_len > MAX_SAFE_RELAY_WIRE_BYTES {
+        return Err(SendFrameError::Encode(format!(
+            "encoded file frame size {wire_len} bytes exceeds safe wire limit {MAX_SAFE_RELAY_WIRE_BYTES} bytes"
+        )));
+    }
+    let wire = frame.encode().map_err(SendFrameError::Encode)?;
+    ws_send_timeout(ws_sink, WsMessage::Binary(wire.into()))
         .await
-        .map_err(|e| format!("WS file frame send error: {e}"))
+        .map_err(SendFrameError::Transport)
 }
 
 async fn push_ring(
@@ -2936,5 +4092,747 @@ discovery_mode = "neo_only"
             .unwrap();
         agent_task.abort();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn liveness_watchdog_detects_missed_pongs_and_sleep_wake_jumps() {
+        let t0_mono = Instant::now();
+        let t0_wall = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut wd = LivenessWatchdog::new_at(t0_mono, t0_wall);
+
+        // Normal 25s tick -> Healthy, first ping sent -> unanswered = 1
+        assert_eq!(
+            wd.evaluate_tick_at(t0_mono + Duration::from_secs(25), t0_wall + Duration::from_secs(25)),
+            WatchdogAction::Healthy
+        );
+        wd.mark_ping_sent(false);
+        assert_eq!(wd.unanswered_pings(), 1);
+
+        // 50s tick (still no Pong) -> still Healthy (< 2 unanswered), second ping sent -> unanswered = 2
+        assert_eq!(
+            wd.evaluate_tick_at(t0_mono + Duration::from_secs(50), t0_wall + Duration::from_secs(50)),
+            WatchdogAction::Healthy
+        );
+        wd.mark_ping_sent(false);
+        assert_eq!(wd.unanswered_pings(), 2);
+
+        // 75s tick with 2 unanswered pings -> Disconnect!
+        match wd.evaluate_tick_at(t0_mono + Duration::from_secs(75), t0_wall + Duration::from_secs(75))
+        {
+            WatchdogAction::Disconnect(reason) => {
+                assert!(
+                    reason.contains("unanswered_pings=2"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected Disconnect on 2 missed pongs, got {other:?}"),
+        }
+
+        // Inbound frame resets unanswered_pings and timestamps
+        let t1_mono = t0_mono + Duration::from_secs(75);
+        let t1_wall = t0_wall + Duration::from_secs(75);
+        wd.record_rx_at(t1_mono, t1_wall);
+        assert_eq!(wd.unanswered_pings(), 0);
+
+        // Short OS sleep/wake jump: mono advanced 25s, wall advanced 45s (20s jump > 15s, <= 75s)
+        match wd.evaluate_tick_at(t1_mono + Duration::from_secs(25), t1_wall + Duration::from_secs(45))
+        {
+            WatchdogAction::ProbeUrgent {
+                wall_elapsed,
+                mono_elapsed,
+            } => {
+                assert_eq!(wall_elapsed, Duration::from_secs(45));
+                assert_eq!(mono_elapsed, Duration::from_secs(25));
+            }
+            other => panic!("expected ProbeUrgent on short sleep jump, got {other:?}"),
+        }
+        // Urgent probe marks unanswered_pings = 2 so dead socket disconnects on next tick
+        wd.mark_ping_sent(true);
+        assert_eq!(wd.unanswered_pings(), 2);
+        match wd.evaluate_tick_at(t1_mono + Duration::from_secs(50), t1_wall + Duration::from_secs(70))
+        {
+            WatchdogAction::Disconnect(_) => {}
+            other => panic!("expected Disconnect if urgent sleep probe goes unanswered, got {other:?}"),
+        }
+
+        // Pure forward NTP clock step: wall jumped +3600s (> 75s) while mono_elapsed = 25s (< 60s)
+        // and unanswered_pings == 0 -> ProbeUrgent (NOT immediate Disconnect!), resetting wall baseline.
+        wd.record_rx_at(t1_mono, t1_wall);
+        let t_ntp_wall = t1_wall + Duration::from_secs(3600);
+        match wd.evaluate_tick_at(t1_mono + Duration::from_secs(25), t_ntp_wall) {
+            WatchdogAction::ProbeUrgent {
+                wall_elapsed,
+                mono_elapsed,
+            } => {
+                assert_eq!(wall_elapsed, Duration::from_secs(3600));
+                assert_eq!(mono_elapsed, Duration::from_secs(25));
+            }
+            other => panic!("expected ProbeUrgent on forward NTP jump, got {other:?}"),
+        }
+        wd.mark_ping_sent(true);
+        assert_eq!(wd.unanswered_pings(), 2);
+        // Healthy socket replies Pong -> stays connected and next tick is Healthy!
+        wd.record_rx_at(
+            t1_mono + Duration::from_secs(26),
+            t_ntp_wall + Duration::from_secs(1),
+        );
+        assert_eq!(
+            wd.evaluate_tick_at(
+                t1_mono + Duration::from_secs(51),
+                t_ntp_wall + Duration::from_secs(26),
+            ),
+            WatchdogAction::Healthy
+        );
+
+        // If the urgent probe after a long wall jump goes unanswered (true OS sleep / dead socket),
+        // the next tick disconnects cleanly.
+        wd.record_rx_at(t1_mono, t1_wall);
+        assert!(matches!(
+            wd.evaluate_tick_at(t1_mono + Duration::from_secs(25), t1_wall + Duration::from_secs(300)),
+            WatchdogAction::ProbeUrgent { .. }
+        ));
+        wd.mark_ping_sent(true);
+        assert!(matches!(
+            wd.evaluate_tick_at(t1_mono + Duration::from_secs(50), t1_wall + Duration::from_secs(325)),
+            WatchdogAction::Disconnect(_)
+        ));
+
+        // Sleep/missed-pong: wall jumped 80s (> 75s) WITH unanswered_pings == 1 -> immediate Disconnect!
+        wd.record_rx_at(t1_mono, t1_wall);
+        wd.mark_ping_sent(false);
+        assert_eq!(wd.unanswered_pings(), 1);
+        match wd.evaluate_tick_at(t1_mono + Duration::from_secs(25), t1_wall + Duration::from_secs(80))
+        {
+            WatchdogAction::Disconnect(reason) => {
+                assert!(reason.contains("wall_elapsed"), "unexpected reason: {reason}");
+                assert!(reason.contains("unanswered_pings=1"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected Disconnect on sleep jump with unanswered ping, got {other:?}"),
+        }
+
+        // True stall with backward NTP step: mono_elapsed = 80s (> 75s) WITH unanswered_pings == 1 -> immediate Disconnect!
+        wd.record_rx_at(t1_mono, t1_wall);
+        wd.mark_ping_sent(false);
+        match wd.evaluate_tick_at(t1_mono + Duration::from_secs(80), t1_wall - Duration::from_secs(30))
+        {
+            WatchdogAction::Disconnect(reason) => {
+                assert!(reason.contains("mono_elapsed"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected Disconnect on mono stall with unanswered ping, got {other:?}"),
+        }
+
+        // Backward NTP wall-clock step with 0 unanswered pings does not falsely trigger disconnect
+        wd.record_rx_at(t1_mono, t1_wall);
+        assert_eq!(
+            wd.evaluate_tick_at(
+                t1_mono + Duration::from_secs(25),
+                t1_wall - Duration::from_secs(30)
+            ),
+            WatchdogAction::Healthy
+        );
+    }
+
+    #[test]
+    fn reconnect_backoff_respects_stability_window_and_elevates_4001_and_auth() {
+        let mut b = ReconnectBackoff::new(RELAY_BASE_BACKOFF_MS, RELAY_MAX_BACKOFF_MS);
+
+        // Short unstable sessions (< 15s) must NOT reset backoff to 500ms; they escalate up to 15s.
+        assert_eq!(
+            b.next_delay_ms(DisconnectOutcome::SessionEnded {
+                duration: Duration::from_secs(2),
+                close_code: None,
+            }),
+            500
+        );
+        assert_eq!(
+            b.next_delay_ms(DisconnectOutcome::SessionEnded {
+                duration: Duration::from_secs(3),
+                close_code: None,
+            }),
+            1_000
+        );
+        assert_eq!(
+            b.next_delay_ms(DisconnectOutcome::SessionEnded {
+                duration: Duration::from_secs(14),
+                close_code: None,
+            }),
+            2_000
+        );
+        assert_eq!(
+            b.next_delay_ms(DisconnectOutcome::SessionEnded {
+                duration: Duration::from_millis(100),
+                close_code: None,
+            }),
+            4_000
+        );
+
+        // Stable session (>= 15s) resets backoff back to 500ms.
+        assert_eq!(
+            b.next_delay_ms(DisconnectOutcome::SessionEnded {
+                duration: Duration::from_secs(15),
+                close_code: None,
+            }),
+            500
+        );
+
+        // Close code 4001 (duplicate instance kick-off) enforces >= 15s even after a stable session,
+        // escalating 15s -> 30s -> 60s -> 60s.
+        assert_eq!(
+            b.next_delay_ms(DisconnectOutcome::SessionEnded {
+                duration: Duration::from_secs(600),
+                close_code: Some(4001),
+            }),
+            15_000
+        );
+        assert_eq!(
+            b.next_delay_ms(DisconnectOutcome::SessionEnded {
+                duration: Duration::from_secs(1),
+                close_code: Some(4001),
+            }),
+            30_000
+        );
+        assert_eq!(
+            b.next_delay_ms(DisconnectOutcome::SessionEnded {
+                duration: Duration::from_secs(1),
+                close_code: Some(4001),
+            }),
+            60_000
+        );
+        assert_eq!(
+            b.next_delay_ms(DisconnectOutcome::SessionEnded {
+                duration: Duration::from_secs(1),
+                close_code: Some(4001),
+            }),
+            60_000
+        );
+
+        // Jittered sleep for 4001 never drops below 15s.
+        for _ in 0..32 {
+            let s = compute_reconnect_sleep_ms(15_000, Some(4001));
+            assert!(s >= 15_000, "4001 sleep dipped below 15s: {s}ms");
+        }
+        assert_eq!(apply_jitter_with_factor(1000, 0.75), 750);
+        assert_eq!(apply_jitter_with_factor(1000, 1.25), 1250);
+
+        // Auth error (HTTP 401/403) backs off up to 60s.
+        let mut auth_b = ReconnectBackoff::new(RELAY_BASE_BACKOFF_MS, RELAY_MAX_BACKOFF_MS);
+        let mut delays = Vec::new();
+        for _ in 0..7 {
+            delays.push(auth_b.next_delay_ms(DisconnectOutcome::ConnectFailed {
+                is_auth_error: true,
+            }));
+        }
+        assert_eq!(delays, vec![2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]);
+    }
+
+    #[tokio::test]
+    async fn oversize_encode_error_does_not_break_ws_or_wedge_offline_ring() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct MockWsSink {
+            sent: Vec<WsMessage>,
+            fail_transport: bool,
+        }
+
+        impl futures_util::Sink<WsMessage> for MockWsSink {
+            type Error = String;
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+            fn start_send(mut self: Pin<&mut Self>, item: WsMessage) -> Result<(), Self::Error> {
+                if self.fail_transport {
+                    return Err("simulated broken pipe".to_string());
+                }
+                self.sent.push(item);
+                Ok(())
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let cluster_id = "cluster-oversize";
+        let e2e_key = derive_e2e_key(cluster_id, "secret-oversize");
+        let huge_str = "X".repeat(MAX_SAFE_RELAY_WIRE_BYTES + 1024);
+
+        let oversize_rpc_resp = DeviceMessage {
+            v: 1,
+            kind: "rpc_resp".to_string(),
+            req_id: "req-huge-1".to_string(),
+            cluster_id: cluster_id.to_string(),
+            device_id: "os-1".to_string(),
+            ts_ms: 1000,
+            body: json!({ "ok": true, "result": { "blob": huge_str } }),
+        };
+        let oversize_event = DeviceMessage {
+            v: 1,
+            kind: "event".to_string(),
+            req_id: "evt-huge-2".to_string(),
+            cluster_id: cluster_id.to_string(),
+            device_id: "os-1".to_string(),
+            ts_ms: 1001,
+            body: json!({ "event": "huge", "blob": "Y".repeat(MAX_SAFE_RELAY_WIRE_BYTES + 1024) }),
+        };
+        let normal_event = DeviceMessage {
+            v: 1,
+            kind: "event".to_string(),
+            req_id: "evt-ok-3".to_string(),
+            cluster_id: cluster_id.to_string(),
+            device_id: "os-1".to_string(),
+            ts_ms: 1002,
+            body: json!({ "event": "ok" }),
+        };
+
+        // 1. Direct send_encrypted_frame returns SendFrameError::Encode without touching sink.
+        let mut sink = MockWsSink {
+            sent: Vec::new(),
+            fail_transport: false,
+        };
+        let err = send_encrypted_frame(&mut sink, &e2e_key, "os-1", "master-1", &oversize_rpc_resp)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SendFrameError::Encode(_)), "got {err:?}");
+        assert!(sink.sent.is_empty());
+
+        // 2. drain_offline_ring drops oversize poison pills, sends a small error rpc_resp fallback
+        // for the oversize rpc_resp, and delivers the subsequent valid message without breaking WS!
+        let ring = Arc::new(Mutex::new(VecDeque::new()));
+        push_ring(&ring, ("master-1".to_string(), oversize_rpc_resp)).await;
+        push_ring(&ring, ("master-1".to_string(), oversize_event)).await;
+        push_ring(&ring, ("master-1".to_string(), normal_event.clone())).await;
+
+        drain_offline_ring(&mut sink, &e2e_key, "os-1", &ring)
+            .await
+            .expect("Encode errors must not break drain_offline_ring");
+        assert!(
+            ring.lock().await.is_empty(),
+            "offline_ring must not retain unencodable poison pills"
+        );
+        assert_eq!(sink.sent.len(), 2);
+
+        // First sent frame is the small fallback rpc_resp error JSON for req-huge-1
+        let WsMessage::Binary(fb_bin) = &sink.sent[0] else {
+            panic!("expected binary fallback frame");
+        };
+        let fb_rf = RelayFrame::decode(fb_bin).unwrap();
+        let fb_msg =
+            open_device_message(&e2e_key, cluster_id, "os-1", "master-1", &fb_rf.payload).unwrap();
+        assert_eq!(fb_msg.kind, "rpc_resp");
+        assert_eq!(fb_msg.req_id, "req-huge-1");
+        assert_eq!(fb_msg.body["ok"], false);
+        assert!(fb_msg.body["error"]
+            .as_str()
+            .unwrap()
+            .contains("wire frame limit"));
+
+        // Second sent frame is the normal valid event that followed the poison pills
+        let WsMessage::Binary(ok_bin) = &sink.sent[1] else {
+            panic!("expected binary normal event frame");
+        };
+        let ok_rf = RelayFrame::decode(ok_bin).unwrap();
+        let ok_msg =
+            open_device_message(&e2e_key, cluster_id, "os-1", "master-1", &ok_rf.payload).unwrap();
+        assert_eq!(ok_msg.req_id, "evt-ok-3");
+
+        // 3. Actual WS transport failure returns SendFrameError::Transport and preserves entry in ring
+        let mut dead_sink = MockWsSink {
+            sent: Vec::new(),
+            fail_transport: true,
+        };
+        push_ring(&ring, ("master-1".to_string(), normal_event)).await;
+        let terr = drain_offline_ring(&mut dead_sink, &e2e_key, "os-1", &ring)
+            .await
+            .unwrap_err();
+        assert!(matches!(terr, SendFrameError::Transport(_)));
+        assert_eq!(ring.lock().await.len(), 1);
+    }
+
+    #[test]
+    fn master_peer_guard_and_err_offline_matching() {
+        assert!(is_master_peer("master-neo", "master-neo"));
+        assert!(is_master_peer("master-eu-1", "master-neo"));
+        assert!(is_master_peer("custom-ctrl", "custom-ctrl"));
+        assert!(!is_master_peer("os-peer-2", "master-neo"));
+        assert!(!is_master_peer("cli-tool", "master-neo"));
+
+        let mk_msg = |kind: &str, method: Option<&str>| DeviceMessage {
+            v: 1,
+            kind: kind.to_string(),
+            req_id: "r1".to_string(),
+            cluster_id: "c1".to_string(),
+            device_id: "os-1".to_string(),
+            ts_ms: 1,
+            body: match method {
+                Some(m) => json!({ "method": m, "params": {} }),
+                None => json!({}),
+            },
+        };
+
+        // Configured master & master-* prefix always accepted
+        assert!(should_update_active_master(
+            "master-eu-2",
+            "os-1",
+            "master-neo",
+            "master-neo",
+            false,
+            &mk_msg("event", None),
+        ));
+        assert!(should_update_active_master(
+            "custom-ctrl",
+            "os-1",
+            "custom-ctrl",
+            "custom-ctrl",
+            false,
+            &mk_msg("event", None),
+        ));
+
+        // Own device_id must NEVER become active_master
+        assert!(!should_update_active_master(
+            "os-1",
+            "os-1",
+            "master-neo",
+            "master-neo",
+            true,
+            &mk_msg("rpc_req", Some("probe")),
+        ));
+
+        // Custom master failover: accepted on authenticated probe / set_sandbox even without "master-" prefix
+        assert!(should_update_active_master(
+            "ctrl-prod-02",
+            "os-1",
+            "master-neo",
+            "master-neo",
+            false,
+            &mk_msg("rpc_req", Some("probe")),
+        ));
+        assert!(should_update_active_master(
+            "ctrl-prod-02",
+            "os-1",
+            "master-neo",
+            "master-neo",
+            false,
+            &mk_msg("rpc_req", Some("set_sandbox")),
+        ));
+
+        // Custom master failover when configured master is offline (manifest_pending_retry = true):
+        // any E2E-authenticated rpc_req or relay_envelope triggers failover
+        assert!(should_update_active_master(
+            "ctrl-prod-02",
+            "os-1",
+            "master-neo",
+            "master-neo",
+            true,
+            &mk_msg("rpc_req", Some("exec")),
+        ));
+        assert!(should_update_active_master(
+            "ctrl-prod-02",
+            "os-1",
+            "master-neo",
+            "master-neo",
+            true,
+            &mk_msg("relay_envelope", None),
+        ));
+
+        // Non-master peer running ordinary exec while configured master is online does NOT hijack active_master
+        assert!(!should_update_active_master(
+            "cli-tool",
+            "os-1",
+            "master-neo",
+            "master-neo",
+            false,
+            &mk_msg("rpc_req", Some("exec")),
+        ));
+        // Non-control messages from arbitrary peers never hijack active_master even during retry
+        assert!(!should_update_active_master(
+            "os-peer-2",
+            "os-1",
+            "master-neo",
+            "master-neo",
+            true,
+            &mk_msg("event", None),
+        ));
+
+        // Real neo-relayd format: src="neo-relay", dst=self, payload=offline_target_id
+        let f_master = RelayFrame {
+            flags: RelayFlags::ErrOffline,
+            src: "neo-relay".to_string(),
+            dst: "os-1".to_string(),
+            payload: b"master-neo".to_vec(),
+        };
+        assert!(err_offline_targets_master(&f_master, "master-neo", "master-neo"));
+
+        let f_other = RelayFrame {
+            flags: RelayFlags::ErrOffline,
+            src: "neo-relay".to_string(),
+            dst: "os-1".to_string(),
+            payload: b"os-other".to_vec(),
+        };
+        assert!(!err_offline_targets_master(&f_other, "master-neo", "master-neo"));
+    }
+
+    #[tokio::test]
+    async fn handle_device_message_awaits_executor_inline_holding_dispatch_permit() {
+        let ws_dir = std::env::temp_dir().join(format!(
+            "neo_transport_sem_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let policy = Arc::new(std::sync::RwLock::new(
+            Policy::from_toml_str(&format!(
+                "allowed_workspaces = [\"{}\"]\nallowed_commands = [\"echo\"]\n",
+                ws_dir.display().to_string().replace('\\', "\\\\")
+            ))
+            .unwrap(),
+        ));
+        let executor = Arc::new(Executor::new(Arc::clone(&policy), None));
+        let mcp_manager = Arc::new(McpManager::new(
+            Arc::clone(&policy),
+            Some("c-sem".to_string()),
+            None,
+            None,
+            None,
+        ));
+        let (out_file_tx, _out_file_rx) = mpsc::channel(8);
+        let file_transfers = FileTransferManager::new(Arc::clone(&policy), out_file_tx);
+        let observed_ip = Arc::new(Mutex::new(None));
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(8);
+        let updating_flag = Arc::new(AtomicBool::new(false));
+        let restart_slot = Arc::new(Mutex::new(None));
+
+        let cfg = AgentConfig {
+            cluster_id: "c-sem".to_string(),
+            device_id: "os-sem".to_string(),
+            master_id: "master-1".to_string(),
+            relay_url: "http://127.0.0.1:1".to_string(),
+            token: "tok".to_string(),
+            e2e_secret: "sec".to_string(),
+            enroll_id: None,
+            relay_enabled: false,
+            mqtt_bind: "127.0.0.1:0".to_string(),
+            uart_device: None,
+            ota_cache_dir: None,
+            updater_state_path: None,
+            policy_path: None,
+            sandbox_override_path: None,
+            self_update_target: None,
+        };
+        let msg = DeviceMessage {
+            v: 1,
+            kind: "rpc_req".to_string(),
+            req_id: "req-inline-1".to_string(),
+            cluster_id: "c-sem".to_string(),
+            device_id: "os-sem".to_string(),
+            ts_ms: now_ms(),
+            body: json!({
+                "method": "exec",
+                "params": { "program": "echo", "args": ["inline-permit"] }
+            }),
+        };
+
+        handle_device_message(
+            &cfg,
+            &policy,
+            &executor,
+            &mcp_manager,
+            &file_transfers,
+            &None,
+            &observed_ip,
+            &outbound_tx,
+            &updating_flag,
+            &restart_slot,
+            "master-1",
+            msg,
+        )
+        .await;
+
+        // Because handle_device_message awaits Executor::dispatch inline (no detached inner spawn),
+        // rpc_resp is ALREADY in outbound_rx immediately upon return (so caller's semaphore permit
+        // was held for the full execution duration).
+        let (dst, resp) = outbound_rx
+            .try_recv()
+            .expect("rpc_resp must already be queued before handle_device_message returns");
+        assert_eq!(dst, "master-1");
+        assert_eq!(resp.req_id, "req-inline-1");
+        assert_eq!(resp.body["ok"], true);
+        assert!(resp.body["result"]["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("inline-permit"));
+
+        let _ = std::fs::remove_dir_all(&ws_dir);
+    }
+
+    #[tokio::test]
+    async fn ws_connect_classifies_http_401_and_403_auth_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+        });
+
+        let err = connect_ws_bearer_detailed(&format!("ws://{addr}/v1/relay"), "bad-tok")
+            .await
+            .unwrap_err();
+        assert_eq!(err.http_status, Some(401));
+        assert!(err.is_auth_error());
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_ping_flushes_single_pong_without_duplicates() {
+        let ws_dir = std::env::temp_dir().join(format!(
+            "neo_transport_pong_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&ws_dir);
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let policy = Arc::new(std::sync::RwLock::new(
+            Policy::from_toml_str(&format!(
+                "allowed_workspaces = [\"{}\"]\n",
+                ws_dir.display().to_string().replace('\\', "\\\\")
+            ))
+            .unwrap(),
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let e2e_secret = "pong-secret";
+        let cluster_id = "cluster-pong";
+        let e2e_key = derive_e2e_key(cluster_id, e2e_secret);
+
+        let server_task = tokio::spawn(async move {
+            let (tx_done, mut rx_done) = mpsc::channel::<()>(1);
+            loop {
+                tokio::select! {
+                    _ = rx_done.recv() => break,
+                    accept_res = listener.accept() => {
+                        let (mut stream, _) = accept_res.unwrap();
+                        let tx_done = tx_done.clone();
+                        tokio::spawn(async move {
+                            let mut peek_buf = [0u8; 512];
+                            let n = stream.peek(&mut peek_buf).await.unwrap_or(0);
+                            let head = String::from_utf8_lossy(&peek_buf[..n]);
+                            if head.starts_with("GET /v1/bootstrap ") {
+                                let mut sink = [0u8; 1024];
+                                let _ = stream.read(&mut sink).await;
+                                let body = br#"{"stun_servers":[]}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.write_all(body).await;
+                                return;
+                            }
+                            if head.starts_with("GET /v1/signal ") {
+                                if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                                    let _ = ws.next().await;
+                                }
+                                return;
+                            }
+                            if head.starts_with("GET /v1/relay ") {
+                                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                                // Read initial manifest
+                                let _manifest = ws.next().await.unwrap().unwrap();
+
+                                // Send a single WS Ping frame, then send a probe RPC so we can
+                                // count every Pong that arrives before the RPC response.
+                                ws.send(WsMessage::Ping(b"keepalive-1".to_vec().into()))
+                                    .await
+                                    .unwrap();
+                                let probe_req = DeviceMessage {
+                                    v: 1,
+                                    kind: "rpc_req".to_string(),
+                                    req_id: "probe-after-ping".to_string(),
+                                    cluster_id: cluster_id.to_string(),
+                                    device_id: "os-pong".to_string(),
+                                    ts_ms: now_ms(),
+                                    body: json!({"method": "probe", "params": {}}),
+                                };
+                                let rf = RelayFrame {
+                                    flags: RelayFlags::Data,
+                                    src: "master-1".to_string(),
+                                    dst: "os-pong".to_string(),
+                                    payload: seal_device_message(&e2e_key, "master-1", "os-pong", &probe_req).unwrap(),
+                                };
+                                ws.send(WsMessage::Binary(rf.encode().unwrap().into()))
+                                    .await
+                                    .unwrap();
+
+                                let mut pong_count = 0usize;
+                                loop {
+                                    match ws.next().await.unwrap().unwrap() {
+                                        WsMessage::Pong(p) => {
+                                            assert_eq!(&p[..], b"keepalive-1");
+                                            pong_count += 1;
+                                        }
+                                        WsMessage::Binary(bin) => {
+                                            let r = RelayFrame::decode(&bin).unwrap();
+                                            if r.flags == RelayFlags::Data {
+                                                let m = open_device_message(&e2e_key, cluster_id, "os-pong", "master-1", &r.payload).unwrap();
+                                                if m.kind == "rpc_resp" && m.req_id == "probe-after-ping" {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                assert_eq!(pong_count, 1, "expected exactly 1 WS Pong frame, got {pong_count}");
+                                let _ = tx_done.send(()).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        let cfg = AgentConfig {
+            cluster_id: cluster_id.to_string(),
+            device_id: "os-pong".to_string(),
+            master_id: "master-1".to_string(),
+            relay_url: format!("http://{addr}"),
+            token: "neo1.dummy.sig".to_string(),
+            e2e_secret: e2e_secret.to_string(),
+            enroll_id: None,
+            relay_enabled: false,
+            mqtt_bind: "127.0.0.1:0".to_string(),
+            uart_device: None,
+            ota_cache_dir: None,
+            updater_state_path: None,
+            policy_path: None,
+            sandbox_override_path: None,
+            self_update_target: None,
+        };
+        let agent_task = tokio::spawn(async move {
+            let _ = run_agent(cfg, policy).await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        agent_task.abort();
+        let _ = std::fs::remove_dir_all(&ws_dir);
     }
 }

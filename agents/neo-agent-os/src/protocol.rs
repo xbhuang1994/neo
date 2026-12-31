@@ -18,6 +18,9 @@ pub const RELAY_MAGIC: [u8; 2] = [0x4E, 0x52]; // "NR"
 pub const RELAY_VERSION: u8 = 0x01;
 pub const RELAY_HEADER_LEN: usize = 10;
 pub const MAX_RELAY_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
+/// Safe outbound wire-frame size budget (6 MiB), leaving headroom below neo-relayd's 8 MiB
+/// MaxFrameBytes limit so oversize frames are caught client-side before killing the WS session.
+pub const MAX_SAFE_RELAY_WIRE_BYTES: usize = 6 * 1024 * 1024;
 pub const E2E_ENVELOPE_VERSION: u8 = 0xE1;
 pub const FILE_ENVELOPE_VERSION: u8 = 0xE3;
 pub const FILE_FRAME_VERSION: u8 = 0x01;
@@ -62,6 +65,10 @@ pub struct RelayFrame {
 }
 
 impl RelayFrame {
+    pub fn encoded_len(&self) -> usize {
+        RELAY_HEADER_LEN + self.src.len() + self.dst.len() + self.payload.len()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, String> {
         let src_bytes = self.src.as_bytes();
         let dst_bytes = self.dst.as_bytes();
@@ -750,6 +757,8 @@ mod tests {
             payload: vec![0xDE, 0xAD, 0xBE, 0xEF],
         };
         let wire = frame.encode().unwrap();
+        assert_eq!(wire.len(), frame.encoded_len());
+        assert!(MAX_SAFE_RELAY_WIRE_BYTES < MAX_RELAY_PAYLOAD_LEN);
         assert_eq!(&wire[0..4], &[0x4E, 0x52, 0x01, 0x01]);
         assert_eq!(wire[4], 8);
         assert_eq!(wire[5], 9);

@@ -15,7 +15,9 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -26,28 +28,80 @@ const (
 	OpPing         = 0x9
 	OpPong         = 0xA
 
+	DefaultMaxFrame = 8 << 20
+
+	defaultWriteTimeout   = 15 * time.Second
+	closeWriteTimeout     = 1 * time.Second
+	closeWriteMuWait      = 20 * time.Millisecond
+	handshakeWriteTimeout = 10 * time.Second
+
 	wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 )
 
 var (
-	ErrClosed       = errors.New("websocket closed")
-	ErrFrameTooBig  = errors.New("websocket frame exceeds max size")
-	ErrProtocol     = errors.New("websocket protocol error")
+	ErrClosed      = errors.New("websocket closed")
+	ErrFrameTooBig = errors.New("websocket frame exceeds max size")
+	ErrProtocol    = errors.New("websocket protocol error")
 )
 
+// CloseError represents an RFC 6455 close frame carrying a status code and optional reason.
+// It wraps ErrClosed so errors.Is(err, ErrClosed) remains true.
+type CloseError struct {
+	Code   uint16
+	Reason string
+}
+
+func (e *CloseError) Error() string {
+	if e.Code == 0 {
+		return ErrClosed.Error()
+	}
+	reason := sanitizeCloseReason(e.Reason)
+	if reason == "" {
+		return fmt.Sprintf("websocket closed (%d)", e.Code)
+	}
+	return fmt.Sprintf("websocket closed (%d: %s)", e.Code, reason)
+}
+
+func sanitizeCloseReason(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	if len(s) > 123 {
+		n := 123
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n]
+	}
+	return s
+}
+
+func (e *CloseError) Unwrap() error {
+	return ErrClosed
+}
+
 type Conn struct {
-	rwc      net.Conn
-	br       *bufio.Reader
-	isClient bool
-	maxFrame int
-	writeMu  sync.Mutex
-	closeMu  sync.Mutex
-	closed   bool
+	rwc             net.Conn
+	br              *bufio.Reader
+	isClient        bool
+	maxFrame        int
+	writeTimeout    time.Duration
+	closeTimeout    time.Duration
+	writeMu         sync.Mutex
+	closeMu         sync.Mutex
+	closed          atomic.Bool
+	writePoisoned   atomic.Bool
+	closeOnce       sync.Once
+	closeErr        error
+	readIdleTimeout atomic.Int64
 }
 
 // Accept upgrades an incoming HTTP request to RFC 6455 WebSocket.
 func Accept(w http.ResponseWriter, r *http.Request, maxFrame int) (*Conn, error) {
-	if !headerContainsToken(r.Header.Get("Connection"), "upgrade") ||
+	if !headerValuesContainToken(r.Header.Values("Connection"), "upgrade") ||
 		!strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") {
 		http.Error(w, "upgrade required", http.StatusUpgradeRequired)
 		return nil, ErrProtocol
@@ -70,6 +124,9 @@ func Accept(w http.ResponseWriter, r *http.Request, maxFrame int) (*Conn, error)
 	if err != nil {
 		return nil, err
 	}
+	// Clear any residual HTTP server deadlines immediately after Hijack, then bound the 101 write.
+	_ = netConn.SetDeadline(time.Time{})
+	_ = netConn.SetWriteDeadline(time.Now().Add(handshakeWriteTimeout))
 
 	acceptKey := computeAcceptKey(key)
 	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
@@ -80,8 +137,9 @@ func Accept(w http.ResponseWriter, r *http.Request, maxFrame int) (*Conn, error)
 		_ = netConn.Close()
 		return nil, err
 	}
+	_ = netConn.SetDeadline(time.Time{})
 	if maxFrame <= 0 {
-		maxFrame = 1 << 20
+		maxFrame = DefaultMaxFrame
 	}
 	return &Conn{
 		rwc:      netConn,
@@ -188,7 +246,7 @@ func Dial(rawURL string, headers http.Header, tlsCfg *tls.Config, timeout time.D
 		rwc:      conn,
 		br:       br,
 		isClient: true,
-		maxFrame: 2 << 20,
+		maxFrame: DefaultMaxFrame,
 	}, resp, nil
 }
 
@@ -200,33 +258,143 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 	return c.rwc.SetWriteDeadline(t)
 }
 
-func (c *Conn) Close() error {
-	c.closeMu.Lock()
-	if c.closed {
-		c.closeMu.Unlock()
-		return nil
+// SetReadIdleTimeout configures a sliding read idle timeout refreshed on every incoming frame,
+// including control frames (OpPing/OpPong) handled internally by ReadMessage.
+func (c *Conn) SetReadIdleTimeout(d time.Duration) {
+	c.readIdleTimeout.Store(int64(d))
+	if d > 0 {
+		_ = c.rwc.SetReadDeadline(time.Now().Add(d))
+	} else {
+		_ = c.rwc.SetReadDeadline(time.Time{})
 	}
-	c.closed = true
-	c.closeMu.Unlock()
-	_ = c.WriteControl(OpClose, nil)
-	return c.rwc.Close()
+}
+
+func (c *Conn) refreshReadDeadline() {
+	if d := time.Duration(c.readIdleTimeout.Load()); d > 0 {
+		_ = c.rwc.SetReadDeadline(time.Now().Add(d))
+	}
+}
+
+func (c *Conn) closeUnderlying() error {
+	c.closeOnce.Do(func() {
+		c.closeErr = c.rwc.Close()
+	})
+	return c.closeErr
+}
+
+func (c *Conn) Close() error {
+	return c.CloseWithCode(0, "")
+}
+
+// CloseNow marks the connection closed and tears down the underlying net.Conn immediately
+// without attempting to write a close frame or waiting on writeMu.
+// It coordinates on closeMu so it never aborts an active CloseWithCode mid-OpClose write.
+func (c *Conn) CloseNow() error {
+	c.closed.Store(true)
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+	return c.closeUnderlying()
+}
+
+// CloseWithCode sends a best-effort RFC 6455 close frame (2-byte big-endian code + reason
+// truncated to <= 123 bytes) with a short bounded write deadline, then closes the socket.
+// When code != 0 and writeMu is briefly held by a healthy writer, it waits up to closeWriteMuWait
+// for the in-flight frame to finish so close codes (4001/1001/1009) are not dropped.
+// If writeMu remains contested by a stalled writer, it skips the close frame and closes the socket
+// immediately (which also unblocks the stalled writer).
+func (c *Conn) CloseWithCode(code uint16, reason string) error {
+	c.closeMu.Lock()
+	defer c.closeMu.Unlock()
+	if !c.closed.CompareAndSwap(false, true) {
+		return c.closeUnderlying()
+	}
+	var wait time.Duration
+	if code != 0 {
+		wait = closeWriteMuWait
+	}
+	if c.tryLockWrite(wait) {
+		if !c.writePoisoned.Load() {
+			var payload []byte
+			if code != 0 {
+				payload = encodeClosePayload(code, reason)
+			}
+			timeout := c.closeTimeout
+			if timeout <= 0 {
+				timeout = closeWriteTimeout
+			}
+			_ = c.writeFrameLocked(OpClose, payload, timeout)
+		}
+		c.writeMu.Unlock()
+	}
+	return c.closeUnderlying()
+}
+
+func (c *Conn) tryLockWrite(wait time.Duration) bool {
+	if c.writeMu.TryLock() {
+		return true
+	}
+	if wait <= 0 {
+		return false
+	}
+	deadline := time.Now().Add(wait)
+	for !c.writePoisoned.Load() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+		if c.writeMu.TryLock() {
+			return true
+		}
+	}
+	return false
+}
+
+func encodeClosePayload(code uint16, reason string) []byte {
+	r := []byte(reason)
+	if len(r) > 123 {
+		n := 123
+		for n > 0 && !utf8.RuneStart(r[n]) {
+			n--
+		}
+		r = r[:n]
+	}
+	payload := make([]byte, 2+len(r))
+	binary.BigEndian.PutUint16(payload[:2], code)
+	copy(payload[2:], r)
+	return payload
 }
 
 func (c *Conn) ReadMessage() (byte, []byte, error) {
 	var msgOp byte
 	var assembled []byte
 	for {
+		c.refreshReadDeadline()
 		fin, op, payload, err := c.readFrame()
 		if err != nil {
 			return 0, nil, err
 		}
+		c.refreshReadDeadline()
 		switch op {
 		case OpPing:
-			_ = c.WriteControl(OpPong, payload)
+			if err := c.WriteControl(OpPong, payload); err != nil {
+				if !errors.Is(err, ErrClosed) {
+					_ = c.CloseNow()
+				}
+				return 0, nil, err
+			}
 			continue
 		case OpPong:
 			continue
 		case OpClose:
+			if len(payload) == 1 {
+				return 0, nil, ErrProtocol
+			}
+			if len(payload) >= 2 {
+				return 0, nil, &CloseError{
+					Code:   binary.BigEndian.Uint16(payload[:2]),
+					Reason: string(payload[2:]),
+				}
+			}
 			return 0, nil, ErrClosed
 		case OpText, OpBinary:
 			if msgOp != 0 {
@@ -276,6 +444,13 @@ func (c *Conn) readFrame() (bool, byte, []byte, error) {
 	masked := (hdr[1] & 0x80) != 0
 	length := uint64(hdr[1] & 0x7F)
 
+	// RFC 6455 §5.5: control frames MUST NOT be fragmented and MUST have payload length <= 125.
+	if op >= 0x8 {
+		if !fin || length > 125 {
+			return false, 0, nil, ErrProtocol
+		}
+	}
+
 	switch length {
 	case 126:
 		var ext [2]byte
@@ -319,7 +494,17 @@ func (c *Conn) readFrame() (bool, byte, []byte, error) {
 func (c *Conn) writeFrame(op byte, payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if c.closed.Load() {
+		return ErrClosed
+	}
+	timeout := c.writeTimeout
+	if timeout <= 0 {
+		timeout = defaultWriteTimeout
+	}
+	return c.writeFrameLocked(op, payload, timeout)
+}
 
+func (c *Conn) writeFrameLocked(op byte, payload []byte, timeout time.Duration) error {
 	header := make([]byte, 0, 14)
 	header = append(header, 0x80|op)
 	n := len(payload)
@@ -354,15 +539,35 @@ func (c *Conn) writeFrame(op byte, payload []byte) error {
 		copy(out, header)
 		copy(out[len(header):], payload)
 	}
-	_ = c.rwc.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	if timeout <= 0 {
+		timeout = defaultWriteTimeout
+	}
+	_ = c.rwc.SetWriteDeadline(time.Now().Add(timeout))
 	_, err := c.rwc.Write(out)
-	return err
+	if err != nil {
+		// Immediately poison and close on any write error (e.g. partial write timeout)
+		// so no subsequent write can corrupt RFC 6455 framing on the same TCP stream.
+		c.writePoisoned.Store(true)
+		c.closed.Store(true)
+		_ = c.closeUnderlying()
+		return err
+	}
+	return nil
 }
 
 func computeAcceptKey(key string) string {
 	h := sha1.New()
 	_, _ = h.Write([]byte(key + wsGUID))
 	return base64.StdEncoding.EncodeToString(h.Sum(nil))
+}
+
+func headerValuesContainToken(vals []string, target string) bool {
+	for _, hdr := range vals {
+		if headerContainsToken(hdr, target) {
+			return true
+		}
+	}
+	return false
 }
 
 func headerContainsToken(hdr, target string) bool {

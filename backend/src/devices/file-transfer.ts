@@ -146,6 +146,7 @@ interface PushSession {
   waiter: (() => void) | null;
   cancelled: boolean;
   cancelReason?: string;
+  abortStatus?: "cancelled" | "failed";
 }
 
 export interface FileTransferManagerOptions {
@@ -231,7 +232,7 @@ export class FileTransferManager {
         transferId,
         data: Buffer.from(reason, "utf8"),
       });
-      void this.abortPullSession(pull, reason, "cancelled");
+      void this.abortPullSession(pull, reason, "cancelled").catch(() => {});
       return true;
     }
 
@@ -239,6 +240,7 @@ export class FileTransferManager {
     if (push) {
       push.cancelled = true;
       push.cancelReason = reason;
+      push.abortStatus = "cancelled";
       this.pushSignal(push, { kind: "abort", reason });
       this.sendFileFrame(push.deviceId, {
         v: 1,
@@ -271,13 +273,21 @@ export class FileTransferManager {
   failForPeer(deviceId: string, reason: string): void {
     for (const pull of Array.from(this.pullSessions.values())) {
       if (pull.deviceId === deviceId) {
-        void this.abortPullSession(pull, reason, "failed");
+        void this.abortPullSession(pull, reason, "failed").catch(() => {});
       }
     }
     for (const push of Array.from(this.pushSessions.values())) {
       if (push.deviceId === deviceId) {
         push.cancelled = true;
         push.cancelReason = reason;
+        if (push.abortStatus !== "cancelled") {
+          push.abortStatus = "failed";
+          this.updateView(push.transferId, {
+            status: "failed",
+            error: reason,
+            completedAt: nowIso(),
+          });
+        }
         this.pushSignal(push, { kind: "abort", reason });
       }
     }
@@ -286,11 +296,19 @@ export class FileTransferManager {
   /** Abort all active transfers on shutdown. */
   failAll(reason: string): void {
     for (const pull of Array.from(this.pullSessions.values())) {
-      void this.abortPullSession(pull, reason, "failed");
+      void this.abortPullSession(pull, reason, "failed").catch(() => {});
     }
     for (const push of Array.from(this.pushSessions.values())) {
       push.cancelled = true;
       push.cancelReason = reason;
+      if (push.abortStatus !== "cancelled") {
+        push.abortStatus = "failed";
+        this.updateView(push.transferId, {
+          status: "failed",
+          error: reason,
+          completedAt: nowIso(),
+        });
+      }
       this.pushSignal(push, { kind: "abort", reason });
     }
   }
@@ -329,7 +347,7 @@ export class FileTransferManager {
           })
           .catch((error) => {
             const msg = error instanceof Error ? error.message : String(error);
-            void this.abortPullSession(pull, msg, "failed");
+            void this.abortPullSession(pull, msg, "failed").catch(() => {});
           });
         break;
       }
@@ -349,7 +367,7 @@ export class FileTransferManager {
         const reason = utf8Decoder.decode(frame.data) || "Remote peer aborted transfer";
         const pull = this.pullSessions.get(frame.transferId);
         if (pull && pull.deviceId === srcNodeId) {
-          void this.abortPullSession(pull, reason, "failed");
+          void this.abortPullSession(pull, reason, "failed").catch(() => {});
           return;
         }
         const push = this.pushSessions.get(frame.transferId);
@@ -477,13 +495,22 @@ export class FileTransferManager {
       throw new Error(errMsg);
     }
 
-    const handle = await fs.promises.open(stagingPath, resumeOffset > 0 ? "r+" : "w");
+    let handle: fs.promises.FileHandle;
+    try {
+      handle = await fs.promises.open(stagingPath, resumeOffset > 0 ? "r+" : "w");
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      this.updateView(transferId, { status: "failed", error: errMsg, completedAt: nowIso() });
+      throw error;
+    }
     let resolveFn!: (res: DeviceFileTransferResult) => void;
     let rejectFn!: (err: Error) => void;
     const completion = new Promise<DeviceFileTransferResult>((resolve, reject) => {
       resolveFn = resolve;
       rejectFn = reject;
     });
+    // Attach immediately so rejecting `completion` while `file.pull.open` is in flight never triggers unhandledRejection.
+    completion.catch(() => {});
 
     const session: PullSession = {
       transferId,
@@ -514,17 +541,32 @@ export class FileTransferManager {
     this.pullSessions.set(transferId, session);
     this.resetPullIdleTimer(session);
 
-    const openRes = await this.invokeDevice(twin.deviceId, {
-      action: "file.pull.open",
-      params: {
-        transfer_id: transferId,
-        path: remotePath,
-        offset: resumeOffset,
-        chunk_size: chunkSize,
-        window_bytes: windowBytes,
-      },
-      timeoutMs: Math.min(timeoutMs, 30_000),
-    });
+    let openRes: DeviceInvokeResult;
+    try {
+      openRes = await this.invokeDevice(twin.deviceId, {
+        action: "file.pull.open",
+        params: {
+          transfer_id: transferId,
+          path: remotePath,
+          offset: resumeOffset,
+          chunk_size: chunkSize,
+          window_bytes: windowBytes,
+        },
+        timeoutMs: Math.min(timeoutMs, 30_000),
+      });
+    } catch (error) {
+      const errText = error instanceof Error ? error.message : String(error);
+      const alreadySettled = session.settled;
+      await this.cleanupPullSession(session, true);
+      if (!alreadySettled && this.views.get(transferId)?.status !== "cancelled") {
+        this.updateView(transferId, { status: "failed", error: errText, completedAt: nowIso() });
+      }
+      throw error;
+    }
+
+    if (session.settled) {
+      return await completion;
+    }
 
     if (openRes.status !== "ok") {
       const errText =
@@ -550,7 +592,9 @@ export class FileTransferManager {
           startedAtMs,
         });
       }
-      this.updateView(transferId, { status: "failed", error: errText, completedAt: nowIso() });
+      if (this.views.get(transferId)?.status !== "cancelled") {
+        this.updateView(transferId, { status: "failed", error: errText, completedAt: nowIso() });
+      }
       throw new Error(errText);
     }
 
@@ -573,16 +617,21 @@ export class FileTransferManager {
       session.nudgeTimer = setInterval(() => {
         if (session.settled) return;
         if (Date.now() - session.lastActivityMs >= PULL_STALL_NUDGE_MS) {
-          this.sendFileFrame(session.deviceId, {
-            v: 1,
-            kind: FILE_FRAME_KIND_ACK,
-            flags: 0,
-            seq: session.chunks,
-            offset: session.receivedBytes,
-            window: session.windowBytes,
-            transferId: session.transferId,
-            data: new Uint8Array(0),
-          });
+          try {
+            this.sendFileFrame(session.deviceId, {
+              v: 1,
+              kind: FILE_FRAME_KIND_ACK,
+              flags: 0,
+              seq: session.chunks,
+              offset: session.receivedBytes,
+              window: session.windowBytes,
+              transferId: session.transferId,
+              data: new Uint8Array(0),
+            });
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            void this.abortPullSession(session, `Pull ACK nudge failed: ${msg}`, "failed").catch(() => {});
+          }
         }
       }, Math.min(PULL_STALL_NUDGE_MS, Math.max(500, Math.floor(timeoutMs / 4))));
     }
@@ -672,6 +721,7 @@ export class FileTransferManager {
       cancelled: false,
     };
     this.pushSessions.set(transferId, session);
+    let usedFallback = false;
 
     try {
       const openRes = await this.invokeDevice(twin.deviceId, {
@@ -688,6 +738,10 @@ export class FileTransferManager {
         timeoutMs: Math.min(timeoutMs, 30_000),
       });
 
+      if (session.cancelled) {
+        throw new Error(session.cancelReason || "Transfer cancelled");
+      }
+
       if (openRes.status !== "ok") {
         const errText =
           openRes.status === "rejected"
@@ -699,6 +753,7 @@ export class FileTransferManager {
           input.allowFallback !== false
         ) {
           this.pushSessions.delete(transferId);
+          usedFallback = true;
           return await this.pushFileViaRpcFallback({
             transferId,
             deviceId: twin.deviceId,
@@ -709,8 +764,11 @@ export class FileTransferManager {
             startedAtMs,
           });
         }
-        this.updateView(transferId, { status: "failed", error: errText, completedAt: nowIso() });
         throw new Error(errText);
+      }
+
+      if (session.cancelled) {
+        throw new Error(session.cancelReason || "Transfer cancelled");
       }
 
       const meta = isRecord(openRes.result) ? openRes.result : {};
@@ -746,6 +804,9 @@ export class FileTransferManager {
         if (resumeOffset > 0) {
           const preBuf = Buffer.allocUnsafe(64 * 1024);
           while (hashedOffset < resumeOffset) {
+            if (session.cancelled) {
+              throw new Error(session.cancelReason || "Transfer cancelled");
+            }
             const want = Math.min(preBuf.byteLength, resumeOffset - hashedOffset);
             const { bytesRead } = await handle.read(preBuf, 0, want, hashedOffset);
             if (bytesRead === 0) {
@@ -814,6 +875,9 @@ export class FileTransferManager {
           if (sendOffset < totalSize && inFlight < effectiveWindow) {
             if (pacingDelayMs > 0) {
               await sleepMs(pacingDelayMs);
+              if (session.cancelled) {
+                throw new Error(session.cancelReason || "Transfer cancelled");
+              }
             }
             const want = Math.min(chunkSize, totalSize - sendOffset);
             const { bytesRead } = await handle.read(readBuf, 0, want, sendOffset);
@@ -953,6 +1017,9 @@ export class FileTransferManager {
         await handle.close();
       }
     } catch (error) {
+      if (usedFallback) {
+        throw error;
+      }
       const errMsg = error instanceof Error ? error.message : String(error);
       if (!session.cancelled) {
         this.sendFileFrame(twin.deviceId, {
@@ -965,9 +1032,11 @@ export class FileTransferManager {
           transferId,
           data: Buffer.from(errMsg, "utf8"),
         });
+      }
+      if (session.abortStatus !== "cancelled") {
         this.updateView(transferId, {
           status: "failed",
-          error: errMsg,
+          error: session.cancelReason || errMsg,
           completedAt: nowIso(),
         });
       }
@@ -993,9 +1062,11 @@ export class FileTransferManager {
       }
       if (frame.data.byteLength > 0) {
         await session.handle.write(frame.data, 0, frame.data.byteLength, frame.offset);
+        if (session.settled) return;
         session.hasher.update(frame.data);
         session.receivedBytes += frame.data.byteLength;
       }
+      if (session.settled) return;
       session.chunks += 1;
       this.updateView(session.transferId, {
         status: "transferring",
@@ -1042,10 +1113,16 @@ export class FileTransferManager {
       return;
     }
 
-    if (session.handle) {
-      await session.handle.sync().catch(() => {});
-      await session.handle.close();
-      session.handle = null;
+    const handle = session.handle;
+    session.handle = null;
+    if (handle) {
+      await handle.sync().catch(() => {});
+      await handle.close();
+    }
+
+    if (session.settled) {
+      await fs.promises.rm(session.stagingPath, { force: true }).catch(() => {});
+      return;
     }
 
     if (!session.overwrite) {
@@ -1062,7 +1139,28 @@ export class FileTransferManager {
       }
     }
 
-    await fs.promises.rename(session.stagingPath, session.localPath);
+    if (session.settled) {
+      await fs.promises.rm(session.stagingPath, { force: true }).catch(() => {});
+      return;
+    }
+    session.settled = true;
+    this.clearPullTimers(session);
+    this.pullSessions.delete(session.transferId);
+
+    try {
+      await fs.promises.rename(session.stagingPath, session.localPath);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      await fs.promises.rm(session.stagingPath, { force: true }).catch(() => {});
+      this.sendAbortFrame(session.deviceId, session.transferId, msg);
+      this.updateView(session.transferId, {
+        status: "failed",
+        error: msg,
+        completedAt: nowIso(),
+      });
+      session.reject(error instanceof Error ? error : new Error(msg));
+      return;
+    }
 
     this.sendFileFrame(session.deviceId, {
       v: 1,
@@ -1094,9 +1192,6 @@ export class FileTransferManager {
       protocol: "binary_e2e_v1",
     };
 
-    session.settled = true;
-    this.clearPullTimers(session);
-    this.pullSessions.delete(session.transferId);
     this.updateView(session.transferId, {
       status: "completed",
       bytesTransferred: expectedTotal,
@@ -1125,12 +1220,13 @@ export class FileTransferManager {
       protocol: "rpc_fallback",
     });
 
-    const handle = await fs.promises.open(opts.stagingPath, opts.resumeOffset > 0 ? "r+" : "w");
+    let handle: fs.promises.FileHandle | null = null;
     let offset = opts.resumeOffset;
     let totalBytes = 0;
     let chunks = 0;
     let canonicalRemotePath = opts.remotePath;
     try {
+      handle = await fs.promises.open(opts.stagingPath, opts.resumeOffset > 0 ? "r+" : "w");
       while (true) {
         const res = await this.invokeDevice(opts.deviceId, {
           action: "fs_read",
@@ -1170,8 +1266,10 @@ export class FileTransferManager {
           break;
         }
       }
-      await handle.sync().catch(() => {});
-      await handle.close();
+      const closingHandle = handle;
+      handle = null;
+      await closingHandle.sync().catch(() => {});
+      await closingHandle.close();
       await fs.promises.rename(opts.stagingPath, opts.localPath);
 
       const sha256Hex = opts.hasher.digest("hex");
@@ -1201,7 +1299,11 @@ export class FileTransferManager {
       });
       return result;
     } catch (error) {
-      await handle.close().catch(() => {});
+      const closingHandle = handle;
+      handle = null;
+      if (closingHandle) {
+        await closingHandle.close().catch(() => {});
+      }
       await fs.promises.rm(opts.stagingPath, { force: true }).catch(() => {});
       const errMsg = error instanceof Error ? error.message : String(error);
       this.updateView(opts.transferId, { status: "failed", error: errMsg, completedAt: nowIso() });
@@ -1223,12 +1325,13 @@ export class FileTransferManager {
       protocol: "rpc_fallback",
     });
 
-    const fullHash = (await computeLocalFilePrefixHash(opts.localPath)).hasher.digest("hex");
-    const handle = await fs.promises.open(opts.localPath, "r");
+    let handle: fs.promises.FileHandle | null = null;
     let offset = 0;
     let chunks = 0;
     let canonicalRemotePath = opts.remotePath;
     try {
+      const fullHash = (await computeLocalFilePrefixHash(opts.localPath)).hasher.digest("hex");
+      handle = await fs.promises.open(opts.localPath, "r");
       const readBuf = Buffer.allocUnsafe(FALLBACK_RPC_CHUNK_BYTES);
       while (true) {
         const want = Math.min(FALLBACK_RPC_CHUNK_BYTES, opts.totalSize - offset);
@@ -1300,7 +1403,11 @@ export class FileTransferManager {
       this.updateView(opts.transferId, { status: "failed", error: errMsg, completedAt: nowIso() });
       throw error;
     } finally {
-      await handle.close();
+      const closingHandle = handle;
+      handle = null;
+      if (closingHandle) {
+        await closingHandle.close().catch(() => {});
+      }
     }
   }
 
@@ -1311,8 +1418,12 @@ export class FileTransferManager {
     session.idleTimer = setTimeout(() => {
       if (session.settled) return;
       const reason = `Pull transfer timed out after ${session.idleTimeoutMs}ms without progress`;
-      this.sendAbortFrame(session.deviceId, session.transferId, reason);
-      void this.abortPullSession(session, reason, "failed");
+      try {
+        this.sendAbortFrame(session.deviceId, session.transferId, reason);
+      } catch {
+        // Best-effort abort frame on idle timeout.
+      }
+      void this.abortPullSession(session, reason, "failed").catch(() => {});
     }, session.idleTimeoutMs);
   }
 
@@ -1328,11 +1439,13 @@ export class FileTransferManager {
   }
 
   private async cleanupPullSession(session: PullSession, removeStaging: boolean): Promise<void> {
+    session.settled = true;
     this.clearPullTimers(session);
     this.pullSessions.delete(session.transferId);
-    if (session.handle) {
-      await session.handle.close().catch(() => {});
-      session.handle = null;
+    const handle = session.handle;
+    session.handle = null;
+    if (handle) {
+      await handle.close().catch(() => {});
     }
     if (removeStaging) {
       await fs.promises.rm(session.stagingPath, { force: true }).catch(() => {});
@@ -1389,8 +1502,15 @@ export class FileTransferManager {
     if (!cfg || !client || !client.isRelayConnected()) {
       return false;
     }
-    const wire = sealFileFrame(frame, cfg.e2eKey, cfg.clusterId, cfg.masterNodeId, dstDeviceId);
-    return client.sendData(dstDeviceId, wire);
+    try {
+      const wire = sealFileFrame(frame, cfg.e2eKey, cfg.clusterId, cfg.masterNodeId, dstDeviceId);
+      return client.sendData(dstDeviceId, wire);
+    } catch (error) {
+      this.onLogError?.(
+        `Failed to send 0xE3 file frame to ${dstDeviceId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      return false;
+    }
   }
 
   private sendAbortFrame(dstDeviceId: string, transferId: string, reason: string): void {

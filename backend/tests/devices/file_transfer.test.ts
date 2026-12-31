@@ -14,6 +14,7 @@ import {
   FILE_FRAME_KIND_DONE,
   FILE_FRAME_KIND_FINISH,
   FLAG_DATA,
+  FLAG_ERR_OFFLINE,
   FLAG_ERR_RATE,
   FLAG_PING,
   FLAG_PONG,
@@ -859,6 +860,380 @@ describe("devices/file-transfer", () => {
       await manager.stop();
       store.close();
     } finally {
+      dir.cleanup();
+    }
+  });
+
+  test("pullFile FLAG_ERR_OFFLINE during file.pull.open and relay disconnect abort cleanly with ZERO unhandled Promise rejections", async () => {
+    const dir = new TempDir("neo-ft-unhandled");
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const store = Store.memory();
+      const clusterId = "cluster-ft-unhandled";
+      const masterId = "master-ft-unhandled";
+      const deviceId = "os-flaky";
+      const e2eKey = "ft-unhandled-e2e-key";
+      let behavior: "offline_on_open" | "hang_after_open" = "offline_on_open";
+
+      const { sockets, wsFactory } = makeMockSockets((sock, raw) => {
+        const frame = decodeRelayFrame(raw);
+        if (frame.flags !== FLAG_DATA || frame.dst !== deviceId) return;
+        if (frame.payload[0] === FILE_ENVELOPE_VERSION) return;
+        const msg = openDeviceMessage(frame.payload, e2eKey, clusterId, masterId, deviceId);
+        if (msg.kind !== "rpc_req" || msg.body.method !== "file.pull.open") return;
+        const params = (msg.body.params ?? {}) as Record<string, unknown>;
+        const transferId = String(params.transfer_id);
+
+        if (behavior === "offline_on_open") {
+          // Relay immediately reports 0x81 FLAG_ERR_OFFLINE BEFORE any rpc_resp arrives!
+          queueMicrotask(() => {
+            sock.emitMessage(
+              encodeRelayFrame({
+                flags: FLAG_ERR_OFFLINE,
+                src: "neo-relay",
+                dst: masterId,
+                payload: new TextEncoder().encode(deviceId),
+              }),
+            );
+          });
+          return;
+        }
+
+        // hang_after_open: reply ok to file.pull.open, then stay silent until relay drops
+        const resp = sealDeviceMessage(
+          {
+            v: 1,
+            kind: "rpc_resp",
+            req_id: msg.req_id,
+            cluster_id: clusterId,
+            device_id: deviceId,
+            ts_ms: Date.now(),
+            body: {
+              ok: true,
+              result: {
+                transfer_id: transferId,
+                path: String(params.path),
+                size: 1024,
+                offset: 0,
+                chunk_size: 4096,
+                protocol: "binary_e2e_v1",
+              },
+            },
+          },
+          e2eKey,
+          deviceId,
+          masterId,
+        );
+        queueMicrotask(() => {
+          sock.emitMessage(
+            encodeRelayFrame({ flags: FLAG_DATA, src: deviceId, dst: masterId, payload: resp }),
+          );
+        });
+      });
+
+      const manager = new DeviceManager({
+        store,
+        masterId: "ft-unhandled",
+        fetchFn: (async () =>
+          new Response(JSON.stringify({ cluster_id: clusterId }), { status: 200 })) as unknown as typeof fetch,
+        wsFactory,
+        pingIntervalMs: 0,
+        reconnectBaseMs: 500,
+        reconnectMaxMs: 1_000,
+      });
+
+      try {
+        await manager.configure(
+          {
+            clusterId,
+            masterNodeId: masterId,
+            relayUrl: "https://relay.ft.test:18443",
+            relaySecret: "sec",
+            e2eKey,
+          },
+          { connect: true },
+        );
+        manager.upsertDeviceManifest(
+          { device_id: deviceId, tier: "os", capabilities: ["file_channel"] },
+          { status: "online" },
+        );
+
+        // 1. FLAG_ERR_OFFLINE during in-flight `file.pull.open` RPC must reject cleanly with ZERO unhandledRejection!
+        const dest1 = path.join(dir.path, "offline-open.bin");
+        await expect(
+          manager.pullFile({
+            deviceId,
+            remotePath: "/ws/offline-open.bin",
+            localPath: dest1,
+            transferId: "ft_offline_open",
+            timeoutMs: 10_000,
+          }),
+        ).rejects.toThrow(/disconnected|offline/i);
+        await Bun.sleep(30);
+        expect(unhandled).toEqual([]);
+        expect(fs.existsSync(path.join(dir.path, ".neo-part-ft_offline_open"))).toBe(false);
+        expect(manager.getTransfer("ft_offline_open")?.status).toBe("failed");
+
+        // 2. Relay WS drop while pull transfer is active fails transfer immediately (doesn't hang 120s)
+        behavior = "hang_after_open";
+        manager.upsertDeviceManifest(
+          { device_id: deviceId, tier: "os", capabilities: ["file_channel"] },
+          { status: "online" },
+        );
+        const dest2 = path.join(dir.path, "relay-drop.bin");
+        const dropPullPromise = manager.pullFile({
+          deviceId,
+          remotePath: "/ws/relay-drop.bin",
+          localPath: dest2,
+          transferId: "ft_relay_drop",
+          timeoutMs: 120_000,
+        });
+        await Bun.sleep(25);
+        const relaySock = sockets.find((s) => s.url.endsWith("/v1/relay") && !s.closed)!;
+        relaySock.close(1006, "relay TCP drop");
+
+        await expect(dropPullPromise).rejects.toThrow(/Relay disconnected/i);
+        await Bun.sleep(30);
+        expect(unhandled).toEqual([]);
+        expect(fs.existsSync(path.join(dir.path, ".neo-part-ft_relay_drop"))).toBe(false);
+      } finally {
+        await manager.stop();
+        store.close();
+      }
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      dir.cleanup();
+    }
+  });
+
+  test("failForPeer / failAll updates active pushFile view to 'failed' (not stuck 'transferring'), cancel preserves 'cancelled', and cancel during open never falls back to RPC", async () => {
+    const dir = new TempDir("neo-ft-push-fail");
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const store = Store.memory();
+      const clusterId = "cluster-push-fail";
+      const masterId = "master-push-fail";
+      const deviceId = "os-push-fail";
+      const e2eKey = "push-fail-e2e-key";
+
+      let mode: "hang_push" | "slow_unsupported_open" = "hang_push";
+      const fallbackRpcCalls: string[] = [];
+
+      const { sockets, wsFactory } = makeMockSockets((sock, raw) => {
+        const frame = decodeRelayFrame(raw);
+        if (frame.flags !== FLAG_DATA || frame.dst !== deviceId) return;
+        if (frame.payload[0] === FILE_ENVELOPE_VERSION) return;
+        const msg = openDeviceMessage(frame.payload, e2eKey, clusterId, masterId, deviceId);
+        if (msg.kind !== "rpc_req") return;
+        const method = String(msg.body.method ?? "");
+        const params = (msg.body.params ?? {}) as Record<string, unknown>;
+
+        const reply = (body: Record<string, unknown>, delayMs = 0) => {
+          const wire = sealDeviceMessage(
+            {
+              v: 1,
+              kind: "rpc_resp",
+              req_id: msg.req_id,
+              cluster_id: clusterId,
+              device_id: deviceId,
+              ts_ms: Date.now(),
+              body,
+            },
+            e2eKey,
+            deviceId,
+            masterId,
+          );
+          const emit = () => {
+            if (!sock.closed) {
+              sock.emitMessage(
+                encodeRelayFrame({ flags: FLAG_DATA, src: deviceId, dst: masterId, payload: wire }),
+              );
+            }
+          };
+          if (delayMs > 0) {
+            setTimeout(emit, delayMs);
+          } else {
+            queueMicrotask(emit);
+          }
+        };
+
+        if (method === "fs_read" || method === "transfer_chunk") {
+          fallbackRpcCalls.push(method);
+          reply({ ok: false, error: "unexpected fallback call" });
+          return;
+        }
+
+        if (mode === "slow_unsupported_open") {
+          reply({ ok: false, error: `unsupported RPC method: ${method}` }, 40);
+          return;
+        }
+
+        if (method === "file.push.open") {
+          // Open succeeds, then peer never ACKs DATA frames so transfer stays in "transferring"
+          reply({
+            ok: true,
+            result: {
+              transfer_id: String(params.transfer_id),
+              path: String(params.path),
+              size: Number(params.size ?? 0),
+              resume_offset: 0,
+              chunk_size: 4096,
+              window_bytes: 4096,
+              protocol: "binary_e2e_v1",
+            },
+          });
+        }
+      });
+
+      const manager = new DeviceManager({
+        store,
+        masterId: "push-fail",
+        fetchFn: (async () =>
+          new Response(JSON.stringify({ cluster_id: clusterId }), { status: 200 })) as unknown as typeof fetch,
+        wsFactory,
+        pingIntervalMs: 0,
+        reconnectBaseMs: 500,
+        reconnectMaxMs: 1_000,
+      });
+
+      const localSrc = path.join(dir.path, "payload.bin");
+      fs.writeFileSync(localSrc, randomBytes(16 * 1024));
+
+      try {
+        await manager.configure(
+          {
+            clusterId,
+            masterNodeId: masterId,
+            relayUrl: "https://relay.push-fail.test:18443",
+            relaySecret: "sec",
+            e2eKey,
+          },
+          { connect: true },
+        );
+        manager.upsertDeviceManifest(
+          { device_id: deviceId, tier: "os", capabilities: ["file_channel"] },
+          { status: "online" },
+        );
+
+        // 1. failForPeer (handleTier1Disconnect) marks active pushFile view as "failed" (NOT stuck "transferring")
+        const peerFailPush = manager.pushFile({
+          deviceId,
+          localPath: localSrc,
+          remotePath: "/ws/peer-fail.bin",
+          transferId: "ft_push_peer_fail",
+          chunkSize: 4096,
+          windowBytes: 4096,
+          timeoutMs: 30_000,
+        });
+        await waitFor(() => manager.getTransfer("ft_push_peer_fail")?.status === "transferring", 2_000);
+        manager.handleTier1Disconnect(deviceId, "peer vanished");
+        await expect(peerFailPush).rejects.toThrow(/disconnected/i);
+        const peerFailView = manager.getTransfer("ft_push_peer_fail");
+        expect(peerFailView?.status).toBe("failed");
+        expect(peerFailView?.error).toContain("disconnected");
+        expect(peerFailView?.completedAt).toBeDefined();
+
+        // 2. failAll (relay WS drop) marks active pushFile view as "failed" (NOT stuck "transferring")
+        manager.upsertDeviceManifest(
+          { device_id: deviceId, tier: "os", capabilities: ["file_channel"] },
+          { status: "online" },
+        );
+        const relayDropPush = manager.pushFile({
+          deviceId,
+          localPath: localSrc,
+          remotePath: "/ws/relay-drop-push.bin",
+          transferId: "ft_push_relay_drop",
+          chunkSize: 4096,
+          windowBytes: 4096,
+          timeoutMs: 30_000,
+        });
+        await waitFor(() => manager.getTransfer("ft_push_relay_drop")?.status === "transferring", 2_000);
+        const relaySock = sockets.find((s) => s.url.endsWith("/v1/relay") && !s.closed)!;
+        relaySock.close(1006, "relay TCP drop");
+        await expect(relayDropPush).rejects.toThrow(/Relay disconnected/i);
+        const relayDropView = manager.getTransfer("ft_push_relay_drop");
+        expect(relayDropView?.status).toBe("failed");
+        expect(relayDropView?.error).toContain("Relay disconnected");
+        expect(relayDropView?.completedAt).toBeDefined();
+
+        // Reconnect relay cleanly for cancel tests
+        await manager.getRelayClient()!.connect();
+
+        // 3. Explicit cancelTransfer keeps pushFile view as "cancelled" (not overwritten to "failed")
+        const cancelPush = manager.pushFile({
+          deviceId,
+          localPath: localSrc,
+          remotePath: "/ws/cancel-push.bin",
+          transferId: "ft_push_cancel",
+          chunkSize: 4096,
+          windowBytes: 4096,
+          timeoutMs: 30_000,
+        });
+        await waitFor(() => manager.getTransfer("ft_push_cancel")?.status === "transferring", 2_000);
+        expect(manager.cancelTransfer("ft_push_cancel", "operator cancelled")).toBe(true);
+        await expect(cancelPush).rejects.toThrow("operator cancelled");
+        const cancelView = manager.getTransfer("ft_push_cancel");
+        expect(cancelView?.status).toBe("cancelled");
+        expect(cancelView?.completedAt).toBeDefined();
+
+        // 4. Cancelling pullFile & pushFile while open RPC is in flight must NOT fall back to RPC!
+        mode = "slow_unsupported_open";
+        const cancelOpenPull = manager.pullFile({
+          deviceId,
+          remotePath: "/ws/slow-open-pull.bin",
+          localPath: path.join(dir.path, "slow-open-pull.bin"),
+          transferId: "ft_cancel_open_pull",
+          timeoutMs: 10_000,
+        });
+        const cancelOpenPush = manager.pushFile({
+          deviceId,
+          localPath: localSrc,
+          remotePath: "/ws/slow-open-push.bin",
+          transferId: "ft_cancel_open_push",
+          timeoutMs: 10_000,
+        });
+        const pullOutcome = cancelOpenPull.then(
+          () => ({ ok: true as const, message: "" }),
+          (err: unknown) => ({
+            ok: false as const,
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        const pushOutcome = cancelOpenPush.then(
+          () => ({ ok: true as const, message: "" }),
+          (err: unknown) => ({
+            ok: false as const,
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+        await Bun.sleep(10);
+        expect(manager.cancelTransfer("ft_cancel_open_pull", "cancel pull during open")).toBe(true);
+        expect(manager.cancelTransfer("ft_cancel_open_push", "cancel push during open")).toBe(true);
+
+        const [pullRes, pushRes] = await Promise.all([pullOutcome, pushOutcome]);
+        expect(pullRes.ok).toBe(false);
+        expect(pullRes.message).toContain("cancel pull during open");
+        expect(pushRes.ok).toBe(false);
+        expect(pushRes.message).toContain("cancel push during open");
+        await Bun.sleep(60); // wait past the delayed unsupported open responses
+        expect(fallbackRpcCalls).toEqual([]);
+        expect(manager.getTransfer("ft_cancel_open_pull")?.status).toBe("cancelled");
+        expect(manager.getTransfer("ft_cancel_open_push")?.status).toBe("cancelled");
+        expect(unhandled).toEqual([]);
+      } finally {
+        await manager.stop();
+        store.close();
+      }
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
       dir.cleanup();
     }
   });

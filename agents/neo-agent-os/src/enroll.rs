@@ -1030,6 +1030,7 @@ Description=Neo Tier 1 OS Agent (cluster %i)
 After=network-online.target
 Wants=network-online.target
 PartOf=neo-agent-slice@%i.slice
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -1051,7 +1052,7 @@ ExecStart={bin} \
   --ota-cache-dir /var/lib/neo-agent/%i/ota \
   $NEO_EXTRA_ARGS
 
-Restart=on-failure
+Restart=always
 RestartSec=5
 KillMode=control-group
 TimeoutStopSec=30
@@ -1161,14 +1162,17 @@ pub(crate) fn render_user_systemd_unit(
 Description=Neo Tier 1 OS Agent (user cluster {cluster_id})
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 WorkingDirectory={}
 EnvironmentFile={}
 ExecStart={} --env-file {} --policy {} --ota-cache-dir {}
-Restart=on-failure
+Restart=always
 RestartSec=5
+KillMode=control-group
+TimeoutStopSec=30
 
 [Install]
 WantedBy=default.target
@@ -1313,13 +1317,24 @@ pub(crate) fn decode_windows_xml_bytes(bytes: &[u8]) -> String {
 }
 
 #[cfg(any(target_os = "windows", test))]
-pub(crate) fn extract_windows_task_xml_command(xml: &str) -> Option<String> {
+fn xml_unescape(s: &str) -> String {
+    s.replace("&apos;", "'")
+        .replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn extract_windows_task_xml_tag(xml: &str, tag: &str) -> Option<String> {
     let lower = xml.to_ascii_lowercase();
-    let open = lower.find("<command>")?;
-    let start = open + "<command>".len();
-    let close_rel = lower[start..].find("</command>")?;
-    let raw = xml[start..start + close_rel].trim();
-    let trimmed = raw.trim_matches('"').trim();
+    let open_pat = format!("<{}>", tag.to_ascii_lowercase());
+    let close_pat = format!("</{}>", tag.to_ascii_lowercase());
+    let open = lower.find(&open_pat)?;
+    let start = open + open_pat.len();
+    let close_rel = lower[start..].find(&close_pat)?;
+    let raw = xml_unescape(xml[start..start + close_rel].trim());
+    let trimmed = raw.trim().trim_matches('"').trim();
     if trimmed.is_empty() {
         None
     } else {
@@ -1328,19 +1343,103 @@ pub(crate) fn extract_windows_task_xml_command(xml: &str) -> Option<String> {
 }
 
 #[cfg(any(target_os = "windows", test))]
+pub(crate) fn extract_windows_task_xml_command(xml: &str) -> Option<String> {
+    extract_windows_task_xml_tag(xml, "command")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn extract_workspace_arg_from_cmdline(args: &str) -> Option<String> {
+    let mut rest = args;
+    while let Some(idx) = rest.find("--workspace") {
+        let after = &rest[idx + "--workspace".len()..];
+        let val_part = if let Some(eq_rest) = after.strip_prefix('=') {
+            eq_rest.trim_start()
+        } else if after.starts_with(char::is_whitespace) {
+            after.trim_start()
+        } else {
+            rest = after;
+            continue;
+        };
+        if val_part.is_empty() {
+            return None;
+        }
+        let extracted = if let Some(quoted) = val_part.strip_prefix('"') {
+            quoted.split('"').next().unwrap_or("")
+        } else {
+            val_part.split_whitespace().next().unwrap_or("")
+        };
+        let trimmed = extracted.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+        rest = after;
+    }
+    None
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn extract_windows_workspace_from_task_xml(xml: &str) -> Option<PathBuf> {
+    if let Some(args) = extract_windows_task_xml_tag(xml, "arguments") {
+        if let Some(ws) = extract_workspace_arg_from_cmdline(&args) {
+            return Some(PathBuf::from(ws));
+        }
+    }
+    extract_windows_task_xml_tag(xml, "workingdirectory").map(PathBuf::from)
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn resolve_windows_workspace_dir(
+    config_dir: &Path,
+    cluster_id: &str,
+    policy_path: &Path,
+) -> PathBuf {
+    let task_xml_path = config_dir.join(cluster_id).join("task.xml");
+    if let Ok(bytes) = std::fs::read(&task_xml_path) {
+        let xml = decode_windows_xml_bytes(&bytes);
+        if let Some(ws) = extract_windows_workspace_from_task_xml(&xml) {
+            return ws;
+        }
+    }
+    if let Ok(raw_policy) = std::fs::read_to_string(policy_path) {
+        if let Ok(cfg) = toml::from_str::<PolicyConfig>(&raw_policy) {
+            if let Some(first_ws) = cfg
+                .allowed_workspaces
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .find(|s| !s.is_empty())
+            {
+                return PathBuf::from(first_ws);
+            }
+        }
+    }
+    config_dir.join(cluster_id).join("work")
+}
+
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn windows_task_xml_needs_bg_migration(xml: &str, has_bg_launcher: bool) -> bool {
     let Some(cmd) = extract_windows_task_xml_command(xml) else {
         return false;
     };
     let norm = cmd.replace('\\', "/").to_ascii_lowercase();
-    if has_bg_launcher {
+    let cmd_needs_migration = if has_bg_launcher {
         !norm.ends_with("neo-agent-os-bg.exe")
     } else {
         norm.ends_with("neo-agent-os.exe")
             || norm.ends_with("run.cmd")
             || norm.ends_with("cmd.exe")
             || norm == "cmd"
+    };
+    if cmd_needs_migration {
+        return true;
     }
+    let compact: String = xml
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    !compact.contains("<multipleinstancespolicy>stopexisting</multipleinstancespolicy>")
+        || !compact.contains("<executiontimelimit>pt0s</executiontimelimit>")
+        || !compact.contains("<stopifgoingonbatteries>false</stopifgoingonbatteries>")
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -1426,7 +1525,9 @@ pub(crate) fn render_macos_plist(
   <key>WorkingDirectory</key>
   <string>{}</string>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Standard</string>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -1447,6 +1548,30 @@ pub(crate) fn render_macos_plist(
         xml_escape(&stdout_log.to_string_lossy()),
         xml_escape(&stderr_log.to_string_lossy()),
     )
+}
+
+#[cfg(unix)]
+pub(crate) fn terminate_pid_and_wait(pid: i32, timeout: Duration) -> bool {
+    if pid <= 1 || pid == std::process::id() as i32 {
+        return true;
+    }
+    let term_rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    if term_rc != 0 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let alive_rc = unsafe { libc::kill(pid, 0) };
+        if alive_rc != 0 {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let sleep_dur = Duration::from_millis(100).min(deadline.saturating_duration_since(now));
+        std::thread::sleep(sleep_dur);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1506,23 +1631,39 @@ fn install_service_linux_system(
         )?;
     }
 
-    // Ensure binary is accessible at /usr/local/bin/neo-agent-os
+    // Ensure binary is accessible at /usr/local/bin/neo-agent-os using atomic
+    // temp-file + rename so another running cluster daemon never triggers ETXTBSY.
     let target_bin = PathBuf::from("/usr/local/bin/neo-agent-os");
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("failed to resolve current_exe: {e}"))?;
-    let bin_for_unit = if current_exe == target_bin {
+    let same_target = current_exe == target_bin
+        || std::fs::canonicalize(&current_exe)
+            .ok()
+            .zip(std::fs::canonicalize(&target_bin).ok())
+            .is_some_and(|(a, b)| a == b);
+    let bin_for_unit = if same_target {
         target_bin
     } else {
         if let Some(parent) = target_bin.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        std::fs::copy(&current_exe, &target_bin).map_err(|e| {
-            format!(
+        let tmp_bin = target_bin.with_file_name(format!(
+            ".neo-agent-os.tmp.{}.{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let install_res = std::fs::copy(&current_exe, &tmp_bin)
+            .and_then(|_| {
+                std::fs::set_permissions(&tmp_bin, std::fs::Permissions::from_mode(0o755))
+            })
+            .and_then(|_| std::fs::rename(&tmp_bin, &target_bin));
+        if let Err(e) = install_res {
+            let _ = std::fs::remove_file(&tmp_bin);
+            return Err(format!(
                 "failed to install neo-agent-os binary to {}: {e}",
                 target_bin.display()
-            )
-        })?;
-        let _ = std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755));
+            ));
+        }
         target_bin
     };
 
@@ -1596,7 +1737,8 @@ fn install_service_linux_system(
     let unit_name = format!("neo-agent-os@{cluster_id}.service");
     run_cmd_checked("systemctl", &["daemon-reload"])?;
     run_cmd_checked("systemctl", &["enable", "--now", &unit_name])?;
-    Ok(format!("systemd system service enabled & started ({unit_name})"))
+    run_cmd_checked("systemctl", &["restart", &unit_name])?;
+    Ok(format!("systemd system service enabled & restarted ({unit_name})"))
 }
 
 #[cfg(target_os = "linux")]
@@ -1644,7 +1786,38 @@ fn install_service_linux_user(
             .unwrap_or(false);
 
     if enable_ok {
-        return Ok(format!("systemd user service enabled & started ({unit_name})"));
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "restart", &unit_name])
+            .output();
+        // Best-effort enable-linger so user systemd services stay alive after SSH logout.
+        if let Some(user) = std::env::var("USER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("LOGNAME").ok().filter(|s| !s.trim().is_empty()))
+        {
+            let user = user.trim();
+            let linger_ok = std::process::Command::new("loginctl")
+                .args(["enable-linger", user])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !linger_ok {
+                let already_lingering = std::process::Command::new("loginctl")
+                    .args(["show-user", user, "-p", "Linger", "--value"])
+                    .output()
+                    .map(|o| {
+                        o.status.success()
+                            && String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("yes")
+                    })
+                    .unwrap_or(false);
+                if !already_lingering {
+                    eprintln!(
+                        "[enroll] warning: systemd user linger is not enabled for '{user}'; run `sudo loginctl enable-linger {user}` so the agent stays running after logout"
+                    );
+                }
+            }
+        }
+        return Ok(format!("systemd user service enabled & restarted ({unit_name})"));
     }
 
     // Fallback when systemd user bus is unavailable (e.g. containers, headless SSH without linger):
@@ -1670,9 +1843,7 @@ fn install_service_linux_user(
     if let Ok(old_pid_str) = std::fs::read_to_string(&pid_file) {
         if let Ok(old_pid) = old_pid_str.trim().parse::<i32>() {
             if old_pid > 1 {
-                unsafe {
-                    let _ = libc::kill(old_pid, libc::SIGTERM);
-                }
+                let _ = terminate_pid_and_wait(old_pid, Duration::from_secs(5));
             }
         }
     }
@@ -1759,16 +1930,42 @@ fn install_service_macos(
     let service_target = format!("{domain}/{label}");
     let plist_str = plist_path.to_string_lossy().to_string();
 
-    // Unload any prior instance cleanly before bootstrap
+    // Unload any prior instance cleanly before bootstrap.
+    // `launchctl bootout` completes asynchronously and may exit with code 36 (EINPROGRESS)
+    // while teardown is still in flight; always poll `launchctl print` unconditionally so
+    // teardown finishes cleanly instead of racing `bootstrap` and falling back to legacy
+    // `launchctl load -w` (which can register duplicate domain entries). If the service was
+    // not loaded, `launchctl print` returns non-zero immediately on iteration 0.
     let _ = std::process::Command::new("launchctl")
         .args(["bootout", &service_target])
         .output();
+    for _ in 0..10 {
+        let still_loaded = std::process::Command::new("launchctl")
+            .args(["print", &service_target])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !still_loaded {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
 
-    let boot_ok = std::process::Command::new("launchctl")
-        .args(["bootstrap", &domain, &plist_str])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+    let mut boot_ok = false;
+    for attempt in 0..6 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let ok = std::process::Command::new("launchctl")
+            .args(["bootstrap", &domain, &plist_str])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            boot_ok = true;
+            break;
+        }
+    }
 
     if !boot_ok {
         let load_out = std::process::Command::new("launchctl")
@@ -1784,6 +1981,76 @@ fn install_service_macos(
     }
 
     Ok(format!("launchd LaunchAgent loaded ({})", plist_path.display()))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn build_powershell_task_running_script(task_name: &str) -> String {
+    let escaped = task_name.replace('\'', "''");
+    format!(
+        "if (-not (Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue)) {{ exit 2 }}; (Get-ScheduledTask -TaskName '{escaped}' -ErrorAction SilentlyContinue).State -eq 'Running'"
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_powershell_running_output(stdout: &str) -> Option<bool> {
+    let last = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    if last.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if last.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn parse_schtasks_csv_running_output(stdout: &str) -> bool {
+    stdout.contains(",\"Running\"") || stdout.contains(",\"正在运行\"")
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_task_running(task_name: &str) -> bool {
+    let ps_script = build_powershell_task_running_script(task_name);
+    if let Ok(out) = win_hidden_command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+        .output()
+    {
+        if out.status.success() {
+            if let Some(running) =
+                parse_powershell_running_output(&String::from_utf8_lossy(&out.stdout))
+            {
+                return running;
+            }
+        }
+    }
+    win_hidden_command("schtasks")
+        .args(["/Query", "/TN", task_name, "/FO", "CSV", "/NH"])
+        .output()
+        .map(|o| {
+            o.status.success()
+                && parse_schtasks_csv_running_output(&String::from_utf8_lossy(&o.stdout))
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn wait_for_windows_task_stopped(task_name: &str, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !is_windows_task_running(task_name) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let sleep_dur = Duration::from_millis(300).min(deadline.saturating_duration_since(now));
+        std::thread::sleep(sleep_dur);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1938,6 +2205,21 @@ fn write_windows_service_artifacts(
 }
 
 #[cfg(target_os = "windows")]
+fn delete_windows_hkcu_run_entry(task_name: &str) -> bool {
+    win_hidden_command("reg")
+        .args([
+            "delete",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            task_name,
+            "/f",
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
 fn install_service_windows(
     cluster_id: &str,
     config_dir: &Path,
@@ -1982,10 +2264,16 @@ fn install_service_windows(
 
     let task_name = format!("NeoAgent-{cluster_id}");
 
-    // Stop any previously running task instance cleanly before re-registering.
-    let _ = win_hidden_command("schtasks")
+    // Stop any previously running task instance cleanly and wait for exit before
+    // re-registering/restarting so the old instance releases locks and log handles.
+    let ended = win_hidden_command("schtasks")
         .args(["/End", "/TN", &task_name])
-        .output();
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if ended {
+        wait_for_windows_task_stopped(&task_name, Duration::from_secs(6));
+    }
 
     // Primary: Task Scheduler XML import using headless GUI-subsystem launcher
     // (no 261-char /TR limit, zero visible console window, works for non-admin per-user
@@ -2003,6 +2291,8 @@ fn install_service_windows(
 
     if let Ok(ref out) = xml_out {
         if out.status.success() {
+            // Deduplicate autostart: remove any stale HKCU Run entry now that Scheduled Task owns startup.
+            let _ = delete_windows_hkcu_run_entry(&task_name);
             let started = win_hidden_command("schtasks")
                 .args(["/Run", "/TN", &task_name])
                 .output()
@@ -2042,6 +2332,7 @@ fn install_service_windows(
             .output();
         if let Ok(ref out) = tr_out {
             if out.status.success() {
+                let _ = delete_windows_hkcu_run_entry(&task_name);
                 let started = win_hidden_command("schtasks")
                     .args(["/Run", "/TN", &task_name])
                     .output()
@@ -2127,7 +2418,7 @@ fn resolve_windows_cluster_paths(
     if !env_path.is_file() || !policy_path.is_file() {
         return None;
     }
-    let workspace_dir = config_dir.join(cluster_id).join("work");
+    let workspace_dir = resolve_windows_workspace_dir(&config_dir, cluster_id, policy_path);
     let ota_dir = ota_cache_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| config_dir.join(cluster_id).join("ota"));
@@ -2166,8 +2457,10 @@ pub(crate) fn ensure_windows_background_service_migrated(
         .args(["/Query", "/TN", &task_name, "/XML"])
         .output();
 
+    let mut has_scheduled_task = false;
     if let Ok(ref out) = query_out {
         if out.status.success() {
+            has_scheduled_task = true;
             let live_xml = decode_windows_xml_bytes(&out.stdout);
             if force_rewrite_task || windows_task_xml_needs_bg_migration(&live_xml, has_bg) {
                 let (_bg, _log, task_xml_path, _vbs, _xml_args) =
@@ -2204,7 +2497,9 @@ pub(crate) fn ensure_windows_background_service_migrated(
         }
     }
 
-    // Also migrate HKCU Run startup entry if one exists and still points to console neo-agent-os.exe.
+    // Deduplicate Task Scheduler vs HKCU Run: if Scheduled Task exists, remove any stale
+    // HKCU Run entry instead of migrating both into dual autostart. Only migrate HKCU Run
+    // when no Scheduled Task is registered.
     let reg_q = win_hidden_command("reg")
         .args([
             "query",
@@ -2215,37 +2510,46 @@ pub(crate) fn ensure_windows_background_service_migrated(
         .output();
     if let Ok(ref out) = reg_q {
         if out.status.success() {
-            let val = String::from_utf8_lossy(&out.stdout);
-            if windows_hkcu_run_value_needs_bg_migration(&val, has_bg) {
-                let (bg_launcher, _log, _xml, run_vbs_path, xml_args) =
-                    write_windows_service_artifacts(
-                        cluster_id,
-                        exe_path,
-                        config_dir,
-                        workspace_dir,
-                        env_path,
-                        policy_path,
-                        ota_cache_dir,
-                        user_id.as_deref(),
-                    )?;
-                let reg_cmd = match bg_launcher.as_deref() {
-                    Some(bg_exe) => format!("\"{}\" {}", bg_exe.display(), xml_args),
-                    None => format!("wscript.exe //B //Nologo \"{}\"", run_vbs_path.display()),
-                };
-                let _ = win_hidden_command("reg")
-                    .args([
-                        "add",
-                        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                        "/v",
-                        &task_name,
-                        "/t",
-                        "REG_SZ",
-                        "/d",
-                        &reg_cmd,
-                        "/f",
-                    ])
-                    .output();
-                migrated = true;
+            if has_scheduled_task {
+                if delete_windows_hkcu_run_entry(&task_name) {
+                    eprintln!(
+                        "[neo-agent-os] removed duplicate HKCU Run entry {task_name} (already managed by Scheduled Task)"
+                    );
+                    migrated = true;
+                }
+            } else {
+                let val = String::from_utf8_lossy(&out.stdout);
+                if windows_hkcu_run_value_needs_bg_migration(&val, has_bg) {
+                    let (bg_launcher, _log, _xml, run_vbs_path, xml_args) =
+                        write_windows_service_artifacts(
+                            cluster_id,
+                            exe_path,
+                            config_dir,
+                            workspace_dir,
+                            env_path,
+                            policy_path,
+                            ota_cache_dir,
+                            user_id.as_deref(),
+                        )?;
+                    let reg_cmd = match bg_launcher.as_deref() {
+                        Some(bg_exe) => format!("\"{}\" {}", bg_exe.display(), xml_args),
+                        None => format!("wscript.exe //B //Nologo \"{}\"", run_vbs_path.display()),
+                    };
+                    let _ = win_hidden_command("reg")
+                        .args([
+                            "add",
+                            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                            "/v",
+                            &task_name,
+                            "/t",
+                            "REG_SZ",
+                            "/d",
+                            &reg_cmd,
+                            "/f",
+                        ])
+                        .output();
+                    migrated = true;
+                }
             }
         }
     }
@@ -2375,7 +2679,8 @@ pub fn run_repair_service(args: RepairServiceArgs) -> Result<(), String> {
             if !env_path.is_file() || !policy_path.is_file() {
                 continue;
             }
-            let workspace_dir = config_dir.join(&cluster_id).join("work");
+            let workspace_dir =
+                resolve_windows_workspace_dir(&config_dir, &cluster_id, &policy_path);
             let ota_cache_dir = config_dir.join(&cluster_id).join("ota");
             let migrated = ensure_windows_background_service_migrated(
                 &cluster_id,
@@ -2620,10 +2925,28 @@ pub async fn run_enroll(args: EnrollArgs) -> Result<EnrollOutcome, String> {
             service_status: "running in foreground".to_string(),
         };
         print_enroll_summary(&outcome);
+        let mut instance_lock = match crate::acquire_instance_lock_with_retry(
+            cfg.ota_cache_dir.as_deref(),
+            &cfg.cluster_id,
+            &cfg.device_id,
+            crate::default_instance_lock_wait(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(()) => {
+                eprintln!(
+                    "[neo-agent-os] another instance is already running for cluster={} device={}; exiting to avoid reconnect storm",
+                    cfg.cluster_id, cfg.device_id
+                );
+                return Ok(outcome);
+            }
+        };
         let shared_policy = Arc::new(std::sync::RwLock::new(policy));
         tokio::select! {
             res = run_agent(cfg, shared_policy) => match res? {
                 AgentExit::Restart(plan) => {
+                    drop(instance_lock.take());
                     let ctx = crate::updater::RestartContext {
                         cluster_id: outcome.cluster_id.clone(),
                         env_file: Some(outcome.env_path.clone()),
@@ -2634,10 +2957,11 @@ pub async fn run_enroll(args: EnrollArgs) -> Result<EnrollOutcome, String> {
                 }
                 AgentExit::Stopped => {}
             },
-            _ = tokio::signal::ctrl_c() => {
-                eprintln!("[neo-agent-os] shutdown signal received");
+            sig = crate::wait_for_shutdown_signal() => {
+                eprintln!("[neo-agent-os] shutdown signal received ({sig})");
             }
         }
+        drop(instance_lock);
         return Ok(outcome);
     }
 
@@ -2823,6 +3147,8 @@ max_exec_timeout_sec = 60
         assert!(!unit.contains("--token"));
         assert!(!unit.contains("--e2e-key"));
         assert!(unit.contains("EnvironmentFile=/etc/neo-agent/cluster-%i.env"));
+        assert!(unit.contains("Restart=always"));
+        assert!(unit.contains("StartLimitIntervalSec=0"));
 
         let slice = render_systemd_slice_unit();
         assert!(slice.contains("[Slice]"));
@@ -2854,6 +3180,10 @@ max_exec_timeout_sec = 60
         );
         assert!(user_unit.contains("--env-file"));
         assert!(!user_unit.contains("--token"));
+        assert!(user_unit.contains("Restart=always"));
+        assert!(user_unit.contains("StartLimitIntervalSec=0"));
+        assert!(user_unit.contains("KillMode=control-group"));
+        assert!(user_unit.contains("TimeoutStopSec=30"));
 
         let plist = render_macos_plist(
             "personal",
@@ -2866,6 +3196,8 @@ max_exec_timeout_sec = 60
         );
         assert!(plist.contains("cn.1inch.neo.agent.personal"));
         assert!(plist.contains("<string>--env-file</string>"));
+        assert!(plist.contains("<key>ProcessType</key>\n  <string>Standard</string>"));
+        assert!(plist.contains("<key>ThrottleInterval</key>\n  <integer>5</integer>"));
         assert!(!plist.contains("--token"));
         assert!(!plist.contains("--e2e-key"));
     }
@@ -3276,7 +3608,45 @@ max_exec_timeout_sec = 60
         assert!(cmd.contains("--ota-cache-dir"));
 
         let plist = render_macos_plist("personal", exe, ws, env, pol, ota, log);
-        assert!(plist.contains("<key>ProcessType</key>\n  <string>Background</string>"));
+        assert!(plist.contains("<key>ProcessType</key>\n  <string>Standard</string>"));
+        assert!(plist.contains("<key>ThrottleInterval</key>\n  <integer>5</integer>"));
+        assert!(!plist.contains("<string>Background</string>"));
+
+        // Task XML with bg launcher still requires migration if critical settings are missing/legacy
+        let xml_ignore_new = xml.replace(
+            "<MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>",
+            "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+        );
+        assert!(windows_task_xml_needs_bg_migration(&xml_ignore_new, true));
+
+        let xml_pt72h = xml.replace(
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+            "<ExecutionTimeLimit>PT72H</ExecutionTimeLimit>",
+        );
+        assert!(windows_task_xml_needs_bg_migration(&xml_pt72h, true));
+
+        let xml_battery_stop = xml.replace(
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+            "<StopIfGoingOnBatteries>true</StopIfGoingOnBatteries>",
+        );
+        assert!(windows_task_xml_needs_bg_migration(&xml_battery_stop, true));
+
+        // Preserves custom WorkingDirectory from existing task.xml when resolving Windows paths
+        let tmp = std::env::temp_dir().join(format!(
+            "neo_win_ws_preserve_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let cluster_dir = tmp.join("mycluster");
+        std::fs::create_dir_all(&cluster_dir).unwrap();
+        let policy_file = tmp.join("policy-mycluster.toml");
+        std::fs::write(&policy_file, "allowed_workspaces = [\"C:\\\\Fallback\\\\Ws\"]\n").unwrap();
+        let custom_ws = Path::new(r"D:\Custom\Projects & Data\neo");
+        let custom_xml = render_windows_task_xml("mycluster", &bg, &args, custom_ws, None);
+        std::fs::write(cluster_dir.join("task.xml"), encode_utf16le_bom(&custom_xml)).unwrap();
+        let resolved_ws = resolve_windows_workspace_dir(&tmp, "mycluster", &policy_file);
+        assert_eq!(resolved_ws, custom_ws);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
@@ -3354,5 +3724,74 @@ max_output_bytes = 8388608
 
         server.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_task_running_powershell_and_csv_parsers_handle_locales() {
+        let script = build_powershell_task_running_script("NeoAgent-prod'1");
+        assert!(script.contains("Get-ScheduledTask -TaskName 'NeoAgent-prod''1'"));
+        assert!(script.contains(".State -eq 'Running'"));
+
+        assert_eq!(parse_powershell_running_output("True\r\n"), Some(true));
+        assert_eq!(parse_powershell_running_output("False\n"), Some(false));
+        assert_eq!(parse_powershell_running_output("  true \r\n"), Some(true));
+        assert_eq!(parse_powershell_running_output(""), None);
+        assert_eq!(parse_powershell_running_output("error text"), None);
+
+        assert!(parse_schtasks_csv_running_output(
+            "\"\\NeoAgent-prod\",\"N/A\",\"Running\"\r\n"
+        ));
+        assert!(parse_schtasks_csv_running_output(
+            "\"\\NeoAgent-prod\",\"N/A\",\"正在运行\"\r\n"
+        ));
+        assert!(!parse_schtasks_csv_running_output(
+            "\"\\NeoAgent-prod\",\"N/A\",\"Ready\"\r\n"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_pid_and_wait_waits_for_graceful_exit_and_guards_invalid_pids() {
+        // Must never signal PID <= 1 or self
+        assert!(terminate_pid_and_wait(0, Duration::from_millis(50)));
+        assert!(terminate_pid_and_wait(1, Duration::from_millis(50)));
+        assert!(terminate_pid_and_wait(-1, Duration::from_millis(50)));
+        assert!(terminate_pid_and_wait(
+            std::process::id() as i32,
+            Duration::from_millis(50)
+        ));
+
+        // Spawn a short-lived process that traps SIGTERM, waits 250ms, then exits.
+        // Reap it on a background thread so it doesn't stay a zombie for kill(pid, 0).
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "trap 'sleep 0.25; exit 0' TERM; echo ready; while :; do sleep 0.1; done",
+            ])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let mut stdout = child.stdout.take().unwrap();
+        let mut ready_buf = [0u8; 6];
+        std::io::Read::read_exact(&mut stdout, &mut ready_buf).unwrap();
+
+        let reaper = std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+
+        let start = std::time::Instant::now();
+        let exited = terminate_pid_and_wait(pid, Duration::from_secs(5));
+        let elapsed = start.elapsed();
+        reaper.join().unwrap();
+
+        assert!(exited, "expected child to exit after SIGTERM");
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "expected wait loop to wait for delayed exit, elapsed={elapsed:?}"
+        );
+        // Process must be gone now
+        let alive = unsafe { libc::kill(pid, 0) };
+        assert_ne!(alive, 0);
     }
 }

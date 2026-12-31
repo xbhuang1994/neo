@@ -154,11 +154,24 @@ fn teardown_service_macos(cluster_id: &str, removed: &mut Vec<PathBuf>) -> Resul
     let label = format!("cn.1inch.neo.agent.{cluster_id}");
     let uid = unsafe { libc::geteuid() };
     let target = format!("gui/{uid}/{label}");
-    let bootout_ok = std::process::Command::new("launchctl")
+    let _ = std::process::Command::new("launchctl")
         .args(["bootout", &target])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
+        .output();
+    // Always poll `launchctl print` unconditionally because macOS `launchctl bootout`
+    // can exit with code 36 (EINPROGRESS) while tearing down asynchronously.
+    // If already unloaded, `launchctl print` fails immediately on iteration 0.
+    let mut still_loaded = true;
+    for _ in 0..10 {
+        still_loaded = std::process::Command::new("launchctl")
+            .args(["print", &target])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !still_loaded {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
 
     if let Ok(home) = std::env::var("HOME") {
         if !home.trim().is_empty() {
@@ -166,7 +179,7 @@ fn teardown_service_macos(cluster_id: &str, removed: &mut Vec<PathBuf>) -> Resul
                 .join("Library")
                 .join("LaunchAgents")
                 .join(format!("{label}.plist"));
-            if !bootout_ok && plist_path.exists() {
+            if still_loaded && plist_path.exists() {
                 let _ = std::process::Command::new("launchctl")
                     .args(["unload", "-w", &plist_path.to_string_lossy()])
                     .output();
@@ -182,10 +195,15 @@ fn teardown_service_windows(cluster_id: &str) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let task_name = format!("NeoAgent-{cluster_id}");
-    let _ = std::process::Command::new("schtasks")
+    let ended = std::process::Command::new("schtasks")
         .args(["/End", "/TN", &task_name])
         .creation_flags(CREATE_NO_WINDOW)
-        .output();
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if ended {
+        crate::enroll::wait_for_windows_task_stopped(&task_name, std::time::Duration::from_secs(6));
+    }
     let _ = std::process::Command::new("schtasks")
         .args(["/Delete", "/F", "/TN", &task_name])
         .creation_flags(CREATE_NO_WINDOW)
@@ -282,9 +300,10 @@ pub fn run_uninstall(args: UninstallArgs) -> Result<UninstallOutcome, String> {
         if let Ok(raw_pid) = std::fs::read_to_string(&pid_path) {
             if let Ok(pid) = raw_pid.trim().parse::<i32>() {
                 if pid > 1 {
-                    unsafe {
-                        let _ = libc::kill(pid, libc::SIGTERM);
-                    }
+                    let _ = crate::enroll::terminate_pid_and_wait(
+                        pid,
+                        std::time::Duration::from_secs(5),
+                    );
                 }
             }
         }

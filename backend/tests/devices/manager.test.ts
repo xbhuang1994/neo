@@ -1879,4 +1879,1371 @@ describe("devices/relay-client & manager", () => {
       dir.cleanup();
     }
   });
+
+  test("RelayClient: async close() stale onclose does NOT trigger reconnect storm or kill new socket ping loop", async () => {
+    class AsyncCloseSocket implements RelaySocket {
+      readyState = 0;
+      binaryType = "arraybuffer";
+      onopen: ((event: unknown) => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onerror: ((event: unknown) => void) | null = null;
+      onclose: ((event: { code?: number; reason?: string }) => void) | null = null;
+      readonly sent: Array<string | Uint8Array | ArrayBuffer> = [];
+      closed = false;
+      onSend?: (data: string | Uint8Array | ArrayBuffer) => void;
+
+      constructor(
+        readonly url: string,
+        readonly headers: Record<string, string>,
+        private readonly closeDelayMs: number,
+      ) {}
+
+      open(): void {
+        if (this.closed) return;
+        this.readyState = 1;
+        this.onopen?.({});
+      }
+
+      emitMessage(data: unknown): void {
+        this.onmessage?.({ data });
+      }
+
+      send(data: string | Uint8Array | ArrayBuffer): void {
+        this.sent.push(data);
+        this.onSend?.(data);
+      }
+
+      close(code = 1000, reason = ""): void {
+        if (this.closed) return;
+        this.readyState = 3;
+        this.closed = true;
+        // Simulate real browser/Bun WebSocket async close event firing after replacement socket is already open!
+        setTimeout(() => {
+          this.onclose?.({ code, reason });
+        }, this.closeDelayMs);
+      }
+    }
+
+    const relaySockets: AsyncCloseSocket[] = [];
+    const signalSockets: AsyncCloseSocket[] = [];
+    const states: string[] = [];
+
+    const client = new RelayClient({
+      relayUrl: "https://relay.storm.test:18443",
+      clusterId: "c-storm",
+      nodeId: "master-storm",
+      tokenProvider: () => "neo1.tok.sig",
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ cluster_id: "c-storm" }), { status: 200 })) as unknown as typeof fetch,
+      wsFactory: (url, headers) => {
+        const ws = new AsyncCloseSocket(url, headers, 15);
+        if (url.endsWith("/v1/relay")) {
+          relaySockets.push(ws);
+          ws.onSend = (raw) => {
+            if (raw instanceof Uint8Array) {
+              const f = decodeRelayFrame(raw);
+              if (f.flags === FLAG_PING) {
+                queueMicrotask(() => {
+                  if (!ws.closed) {
+                    ws.emitMessage(
+                      encodeRelayFrame({
+                        flags: FLAG_PONG,
+                        src: "neo-relay",
+                        dst: "master-storm",
+                        payload: f.payload,
+                      }),
+                    );
+                  }
+                });
+              }
+            }
+          };
+        } else {
+          signalSockets.push(ws);
+          ws.onSend = (raw) => {
+            if (typeof raw === "string") {
+              const msg = JSON.parse(raw) as { type?: string };
+              if (msg.type === "heartbeat") {
+                queueMicrotask(() => {
+                  if (!ws.closed) {
+                    ws.emitMessage(JSON.stringify({ type: "heartbeat_ack", ok: true }));
+                  }
+                });
+              }
+            }
+          };
+        }
+        queueMicrotask(() => ws.open());
+        return ws;
+      },
+      pingIntervalMs: 30,
+      reconnectBaseMs: 25,
+      reconnectMaxMs: 100,
+      stabilityWindowMs: 200,
+      onStateChange: (s) => states.push(s),
+    });
+
+    try {
+      await client.connect();
+      expect(relaySockets.length).toBe(1);
+      expect(signalSockets.length).toBe(1);
+      const firstRelay = relaySockets[0]!;
+      const firstSignal = signalSockets[0]!;
+
+      // Replace sockets via explicit reconnect while old sockets emit delayed async onclose!
+      await client.connect();
+      expect(relaySockets.length).toBe(2);
+      const secondRelay = relaySockets[1]!;
+      expect(firstRelay.closed).toBe(true);
+      expect(firstSignal.closed).toBe(false); // Healthy signal socket stays untouched!
+
+      // Wait well past old socket's delayed async onclose (15ms) and multiple ping ticks (30ms each)
+      await Bun.sleep(110);
+
+      // Zero extra reconnect storm; new relay socket stays connected and actively pinging!
+      expect(relaySockets.length).toBe(2);
+      expect(signalSockets.length).toBe(1);
+      expect(client.getState()).toBe("connected");
+      expect(client.isRelayConnected()).toBe(true);
+      expect(secondRelay.sent.length).toBeGreaterThanOrEqual(2);
+      expect(client.getLastPongAtMs()).toBeGreaterThan(0);
+      expect(states.at(-1)).toBe("connected");
+    } finally {
+      client.close();
+    }
+  });
+
+  test("RelayClient: signal WS drop reconnects signal ONLY without tearing down healthy relay WS, prevents loopback hairpinning, guards concurrent connect(), and survives send() throws", async () => {
+    const relaySockets: MockRelaySocket[] = [];
+    const signalSockets: MockRelaySocket[] = [];
+    const stateChanges: string[] = [];
+    const errors: string[] = [];
+    let bootstrapCalls = 0;
+
+    const client = new RelayClient({
+      relayUrl: "http://127.0.0.1:18443",
+      clusterId: "c-decouple",
+      nodeId: "master-decouple",
+      tokenProvider: () => "neo1.tok.sig",
+      fetchFn: (async () => {
+        bootstrapCalls += 1;
+        await Bun.sleep(15);
+        // Simulate co-located relay returning public NAT/Caddy URLs in /v1/bootstrap
+        return new Response(
+          JSON.stringify({
+            cluster_id: "c-decouple",
+            relay_ws_url: "wss://neo.1inch.cn:18443/v1/relay",
+            signal_ws_url: "wss://neo.1inch.cn:18443/v1/signal",
+          }),
+          { status: 200 },
+        );
+      }) as unknown as typeof fetch,
+      wsFactory: (url, headers) => {
+        const ws = new MockRelaySocket(url, headers);
+        if (url.includes("/v1/relay")) {
+          relaySockets.push(ws);
+        } else {
+          signalSockets.push(ws);
+        }
+        queueMicrotask(() => {
+          if (!ws.closed) ws.open();
+        });
+        return ws;
+      },
+      pingIntervalMs: 0,
+      reconnectBaseMs: 20,
+      reconnectMaxMs: 50,
+      onStateChange: (s) => stateChanges.push(s),
+      onLogError: (m) => errors.push(m),
+    });
+
+    try {
+      // Overlapping concurrent connect() calls must coalesce and never open duplicate sockets
+      await Promise.all([client.connect(), client.connect(), client.connect()]);
+      expect(bootstrapCalls).toBe(1);
+      expect(relaySockets.length).toBe(1);
+      expect(signalSockets.length).toBe(1);
+
+      // Loopback hairpinning prevented: stays on ws://127.0.0.1:18443 instead of wss://neo.1inch.cn:18443
+      expect(relaySockets[0]!.url).toBe("ws://127.0.0.1:18443/v1/relay");
+      expect(signalSockets[0]!.url).toBe("ws://127.0.0.1:18443/v1/signal");
+
+      const healthyRelay = relaySockets[0]!;
+      const firstSignal = signalSockets[0]!;
+      const stateCountBeforeSignalDrop = stateChanges.length;
+
+      // Drop /v1/signal -> ONLY /v1/signal reconnects; /v1/relay stays healthy and uninterrupted!
+      firstSignal.close(1006, "signal flap");
+      await Bun.sleep(60);
+
+      expect(signalSockets.length).toBe(2);
+      expect(relaySockets.length).toBe(1);
+      expect(healthyRelay.closed).toBe(false);
+      expect(client.isRelayConnected()).toBe(true);
+      expect(client.isSignalConnected()).toBe(true);
+      expect(client.getState()).toBe("connected");
+      expect(stateChanges.length).toBe(stateCountBeforeSignalDrop);
+
+      // Crash-proof sendRawFrame: throwing ws.send returns false and triggers reconnect instead of crashing
+      healthyRelay.send = () => {
+        throw new Error("socket write EPIPE");
+      };
+      expect(client.sendData("os-1", new Uint8Array([1, 2, 3]))).toBe(false);
+      expect(errors.some((e) => e.includes("EPIPE"))).toBe(true);
+      await Bun.sleep(60);
+      expect(relaySockets.length).toBe(2);
+      expect(client.isRelayConnected()).toBe(true);
+    } finally {
+      client.close();
+    }
+  });
+
+  test("RelayClient: missed Pong watchdog force-closes and reconnects half-open Relay WS", async () => {
+    const relaySockets: MockRelaySocket[] = [];
+    const logs: string[] = [];
+    const states: string[] = [];
+
+    const client = new RelayClient({
+      relayUrl: "https://relay.pong.test:18443",
+      clusterId: "c-pong",
+      nodeId: "master-pong",
+      tokenProvider: () => "neo1.tok.sig",
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ cluster_id: "c-pong" }), { status: 200 })) as unknown as typeof fetch,
+      wsFactory: (url, headers) => {
+        const ws = new MockRelaySocket(url, headers);
+        if (url.endsWith("/v1/relay")) {
+          const idx = relaySockets.length;
+          relaySockets.push(ws);
+          if (idx >= 1) {
+            // Second (recovered) relay socket answers pings with FLAG_PONG
+            const origSend = ws.send.bind(ws);
+            ws.send = (data) => {
+              origSend(data);
+              if (data instanceof Uint8Array) {
+                const frame = decodeRelayFrame(data);
+                if (frame.flags === FLAG_PING) {
+                  queueMicrotask(() => {
+                    if (!ws.closed) {
+                      ws.emitMessage(
+                        encodeRelayFrame({
+                          flags: FLAG_PONG,
+                          src: "neo-relay",
+                          dst: "master-pong",
+                          payload: frame.payload,
+                        }),
+                      );
+                    }
+                  });
+                }
+              }
+            };
+          }
+          // First socket (idx === 0) silently blackholes pings (half-open TCP)
+        } else {
+          // Signal socket replies heartbeat_ack normally
+          const origSend = ws.send.bind(ws);
+          ws.send = (data) => {
+            origSend(data);
+            if (typeof data === "string") {
+              queueMicrotask(() => {
+                if (!ws.closed) {
+                  ws.emitMessage(JSON.stringify({ type: "heartbeat_ack", ok: true }));
+                }
+              });
+            }
+          };
+        }
+        queueMicrotask(() => {
+          if (!ws.closed) ws.open();
+        });
+        return ws;
+      },
+      pingIntervalMs: 25,
+      reconnectBaseMs: 20,
+      reconnectMaxMs: 50,
+      onLogError: (m) => logs.push(m),
+      onStateChange: (s) => states.push(s),
+    });
+
+    try {
+      await client.connect();
+      expect(relaySockets.length).toBe(1);
+      const halfOpenRelay = relaySockets[0]!;
+
+      // Wait for 3 ping intervals (~75ms) + reconnect (~25ms) + healthy pongs (~75ms)
+      await Bun.sleep(210);
+
+      expect(halfOpenRelay.closed).toBe(true);
+      expect(logs.some((m) => m.includes("liveness timeout"))).toBe(true);
+      expect(states).toContain("reconnecting");
+      expect(relaySockets.length).toBe(2);
+      expect(client.isRelayConnected()).toBe(true);
+      expect(client.getMissedPongs()).toBe(0);
+      expect(client.getLastPongAtMs()).toBeGreaterThan(0);
+      expect(client.getLastRelayRxAtMs()).toBeGreaterThan(0);
+    } finally {
+      client.close();
+    }
+  });
+
+  test("RelayClient: stability window preserves backoff on short-lived connections, resets after stable uptime, and elevates backoff on close code 4001", async () => {
+    const relaySockets: MockRelaySocket[] = [];
+    const logs: string[] = [];
+
+    const client = new RelayClient({
+      relayUrl: "https://relay.backoff.test:18443",
+      clusterId: "c-backoff",
+      nodeId: "master-backoff",
+      tokenProvider: () => "neo1.tok.sig",
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ cluster_id: "c-backoff" }), { status: 200 })) as unknown as typeof fetch,
+      wsFactory: (url, headers) => {
+        const ws = new MockRelaySocket(url, headers);
+        if (url.endsWith("/v1/relay")) {
+          relaySockets.push(ws);
+        }
+        queueMicrotask(() => {
+          if (!ws.closed) ws.open();
+        });
+        return ws;
+      },
+      pingIntervalMs: 0,
+      reconnectBaseMs: 25,
+      reconnectMaxMs: 400,
+      stabilityWindowMs: 120,
+      onLogError: (m) => logs.push(m),
+    });
+
+    try {
+      await client.connect();
+      expect(relaySockets.length).toBe(1);
+
+      // Record a peer route hint to verify clearing on relay disconnect
+      // (simulate via direct signal message)
+      expect(client.getReconnectAttempt()).toBe(0);
+
+      // Short-lived drop #1 (< stabilityWindowMs): reconnectAttempt -> 1
+      relaySockets[0]!.close(1006, "short drop 1");
+      expect(client.getReconnectAttempt()).toBe(1);
+      const delay1 = client.getLastScheduledReconnectDelayMs();
+      expect(delay1).toBeGreaterThanOrEqual(18); // 25 * 0.75 = 18.75 -> 19
+      expect(delay1).toBeLessThanOrEqual(32); // 25 * 1.25 = 31.25 -> 31
+
+      // Wait for reconnect #1
+      await Bun.sleep(50);
+      expect(relaySockets.length).toBe(2);
+      expect(client.isRelayConnected()).toBe(true);
+      // Still within stabilityWindowMs: reconnectAttempt MUST NOT have been reset in onopen!
+      expect(client.getReconnectAttempt()).toBe(1);
+
+      // Short-lived drop #2 (< stabilityWindowMs): reconnectAttempt -> 2 (exponential backoff!)
+      relaySockets[1]!.close(1006, "short drop 2");
+      expect(client.getReconnectAttempt()).toBe(2);
+      const delay2 = client.getLastScheduledReconnectDelayMs();
+      expect(delay2).toBeGreaterThanOrEqual(37); // 50 * 0.75 = 37.5 -> 38
+      expect(delay2).toBeLessThanOrEqual(63); // 50 * 1.25 = 62.5 -> 63
+
+      // Wait for reconnect #2 and let it stay open past stabilityWindowMs (120ms)
+      await Bun.sleep(220);
+      expect(relaySockets.length).toBe(3);
+      expect(client.isRelayConnected()).toBe(true);
+      expect(client.getReconnectAttempt()).toBe(0);
+    } finally {
+      client.close();
+    }
+
+    // Separate client with default reconnectMaxMs (30s) to verify close code 4001 elevated >= 10_000ms backoff + warning
+    const dupSockets: MockRelaySocket[] = [];
+    const dupLogs: string[] = [];
+    const dupClient = new RelayClient({
+      relayUrl: "https://relay.dup.test:18443",
+      clusterId: "c-dup",
+      nodeId: "master-dup",
+      tokenProvider: () => "neo1.tok.sig",
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ cluster_id: "c-dup" }), { status: 200 })) as unknown as typeof fetch,
+      wsFactory: (url, headers) => {
+        const ws = new MockRelaySocket(url, headers);
+        if (url.endsWith("/v1/relay")) dupSockets.push(ws);
+        queueMicrotask(() => {
+          if (!ws.closed) ws.open();
+        });
+        return ws;
+      },
+      pingIntervalMs: 0,
+      reconnectBaseMs: 1_000,
+      reconnectMaxMs: 30_000,
+      onLogError: (m) => dupLogs.push(m),
+    });
+
+    try {
+      await dupClient.connect();
+      expect(dupSockets.length).toBe(1);
+      dupSockets[0]!.close(4001, "replaced by newer connection");
+      expect(dupLogs.some((m) => m.includes("4001") && /duplicate/i.test(m))).toBe(true);
+      const firstDupDelay = dupClient.getLastScheduledReconnectDelayMs();
+      // 10_000ms elevated base with full ±25% jitter (unclamped lower half) -> [7_500, 12_500]
+      expect(firstDupDelay).toBeGreaterThanOrEqual(7_500);
+      expect(firstDupDelay).toBeLessThanOrEqual(12_500);
+
+      // Simulate second consecutive 4001 eviction -> escalates from 10s base to 20s base ([15_000, 25_000])
+      await dupClient.connect();
+      expect(dupSockets.length).toBe(2);
+      dupSockets[1]!.close(4001, "replaced again");
+      const secondDupDelay = dupClient.getLastScheduledReconnectDelayMs();
+      expect(secondDupDelay).toBeGreaterThanOrEqual(15_000);
+      expect(secondDupDelay).toBeLessThanOrEqual(25_000);
+    } finally {
+      dupClient.close();
+    }
+
+    // Small custom reconnectMaxMs (unit-test friendly) must NOT wait 10s on 4001
+    const smallDupSockets: MockRelaySocket[] = [];
+    const smallDupClient = new RelayClient({
+      relayUrl: "https://relay.smalldup.test:18443",
+      clusterId: "c-smalldup",
+      nodeId: "master-smalldup",
+      tokenProvider: () => "neo1.tok.sig",
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ cluster_id: "c-smalldup" }), { status: 200 })) as unknown as typeof fetch,
+      wsFactory: (url, headers) => {
+        const ws = new MockRelaySocket(url, headers);
+        if (url.endsWith("/v1/relay")) smallDupSockets.push(ws);
+        queueMicrotask(() => {
+          if (!ws.closed) ws.open();
+        });
+        return ws;
+      },
+      pingIntervalMs: 0,
+      reconnectBaseMs: 25,
+      reconnectMaxMs: 200,
+    });
+    try {
+      await smallDupClient.connect();
+      smallDupSockets[0]!.close(4001, "dup");
+      const smallDelay = smallDupClient.getLastScheduledReconnectDelayMs();
+      expect(smallDelay).toBeGreaterThanOrEqual(150);
+      expect(smallDelay).toBeLessThanOrEqual(200);
+    } finally {
+      smallDupClient.close();
+    }
+  });
+
+  test("DeviceManager: unidentified 0x81 ErrOffline does NOT fail healthy devices' pending RPCs, LAN non-2xx falls back safely, and sendData throw cancels waiter", async () => {
+    const store = Store.memory();
+    const { sockets, wsFactory } = makeMockSockets();
+    const clusterId = "cluster-err81";
+    const e2eKey = "err81-e2e-key";
+    let now = 1_700_000_000_000;
+    let lanStatus = 503;
+
+    const manager = new DeviceManager({
+      store,
+      masterId: "err81",
+      nowMs: () => now,
+      staleSweepIntervalMs: 0,
+      fetchFn: (async (url: string | URL) => {
+        if (String(url).endsWith("/rpc")) {
+          return new Response("service unavailable", { status: lanStatus });
+        }
+        return new Response(JSON.stringify({ cluster_id: clusterId }), { status: 200 });
+      }) as unknown as typeof fetch,
+      wsFactory,
+      pingIntervalMs: 0,
+    });
+
+    try {
+      await manager.configure(
+        {
+          clusterId,
+          masterNodeId: "master-err81",
+          relayUrl: "https://relay.err81.test:18443",
+          relaySecret: "err81-secret",
+          e2eKey,
+        },
+        { connect: true },
+      );
+      const relaySock = sockets.find((s) => s.url.endsWith("/v1/relay"))!;
+
+      manager.upsertDeviceManifest(
+        { device_id: "os-healthy", tier: "os", capabilities: ["exec"] },
+        { status: "online" },
+      );
+      manager.upsertDeviceManifest(
+        { device_id: "os-lan-fb", tier: "os", capabilities: ["exec"] },
+        { status: "online", route: "lan", lanUrl: "http://192.168.1.50:8787", customName: "LAN主机" },
+      );
+
+      // 1. Start in-flight RPC on os-healthy
+      const rpcPromise = manager.invoke("os-healthy", { action: "exec", params: { program: "uname" } });
+      await Bun.sleep(10);
+      expect(relaySock.sent.length).toBe(1);
+      const reqMsg = openDeviceMessage(
+        decodeRelayFrame(relaySock.sent[0] as Uint8Array).payload,
+        e2eKey,
+        clusterId,
+        "master-err81",
+        "os-healthy",
+      );
+
+      // Emit unidentified 0x81 ErrOffline (src="neo-relay", dst=master, empty payload -> reason="Peer offline")
+      relaySock.emitMessage(
+        encodeRelayFrame({
+          flags: FLAG_ERR_OFFLINE,
+          src: "neo-relay",
+          dst: "master-err81",
+          payload: new Uint8Array(0),
+        }),
+      );
+      await Bun.sleep(10);
+
+      // os-healthy MUST remain online and its pending RPC MUST NOT be failed!
+      expect(manager.getDevice("os-healthy")?.status).toBe("online");
+
+      // Advance clock and deliver rpc_resp -> resolves ok AND updates lastSeenMs!
+      now += 25_000;
+      const respWire = sealDeviceMessage(
+        {
+          v: 1,
+          kind: "rpc_resp",
+          req_id: reqMsg.req_id,
+          cluster_id: clusterId,
+          device_id: "os-healthy",
+          ts_ms: now,
+          body: { ok: true, result: { stdout: "Linux\n" } },
+        },
+        e2eKey,
+        "os-healthy",
+        "master-err81",
+      );
+      manager.handleRelayFrame({ flags: FLAG_DATA, src: "os-healthy", dst: "master-err81", payload: respWire });
+      const rpcRes = await rpcPromise;
+      expect(rpcRes.status).toBe("ok");
+      expect(manager.getDevice("os-healthy")?.lastSeenMs).toBe(now);
+
+      // 2. LAN non-2xx HTTP 503 downgrades route to "relay" while preserving customName and completes via relay
+      const lanFallbackPromise = manager.invoke("os-lan-fb", { action: "exec", params: { program: "id" } });
+      await Bun.sleep(15);
+      expect(manager.getDevice("os-lan-fb")?.route).toBe("relay");
+      expect(manager.getDevice("os-lan-fb")?.customName).toBe("LAN主机");
+      const fbMsg = openDeviceMessage(
+        decodeRelayFrame(relaySock.sent[relaySock.sent.length - 1] as Uint8Array).payload,
+        e2eKey,
+        clusterId,
+        "master-err81",
+        "os-lan-fb",
+      );
+      manager.handleRelayFrame({
+        flags: FLAG_DATA,
+        src: "os-lan-fb",
+        dst: "master-err81",
+        payload: sealDeviceMessage(
+          {
+            v: 1,
+            kind: "rpc_resp",
+            req_id: fbMsg.req_id,
+            cluster_id: clusterId,
+            device_id: "os-lan-fb",
+            ts_ms: now,
+            body: { ok: true, result: { stdout: "uid=1000\n" } },
+          },
+          e2eKey,
+          "os-lan-fb",
+          "master-err81",
+        ),
+      });
+      expect((await lanFallbackPromise).status).toBe("ok");
+
+      // 3. Synchronous sendData throw inside dispatchTier1Rpc cancels waiter and returns rejected cleanly
+      const client = manager.getRelayClient()!;
+      const origSendData = client.sendData.bind(client);
+      client.sendData = () => {
+        throw new Error("sync send boom");
+      };
+      const sendThrowRes = await manager.invoke("os-healthy", {
+        action: "exec",
+        params: { program: "date" },
+      });
+      expect(sendThrowRes).toEqual({
+        status: "rejected",
+        deviceId: "os-healthy",
+        action: "exec",
+        error: "sync send boom",
+      });
+      expect((manager as unknown as { pendingTier1Rpcs: Map<string, unknown> }).pendingTier1Rpcs.size).toBe(0);
+      client.sendData = origSendData;
+    } finally {
+      await manager.stop();
+      store.close();
+    }
+  });
+
+  test("DeviceManager: unknown peer heartbeat & /v1/peers reconciliation trigger probe discovery, stale sweep marks absent offline, and child MCUs + sandbox recover on reconnect", async () => {
+    const store = Store.memory();
+    const clusterId = "cluster-reconcile";
+    const masterId = "master-reconcile";
+    const e2eKey = "reconcile-e2e-key";
+    let now = 1_700_000_000_000;
+
+    const probedTargets: string[] = [];
+    const sandboxSyncTargets: string[] = [];
+    let managerRef: DeviceManager | null = null;
+    let peersPayload: { peers: Array<Record<string, unknown>> } = { peers: [] };
+
+    const { wsFactory } = makeMockSockets();
+    const wrappedWsFactory = (url: string, headers: Record<string, string>) => {
+      const ws = wsFactory(url, headers);
+      if (url.endsWith("/v1/relay")) {
+        const origSend = ws.send.bind(ws);
+        ws.send = (raw) => {
+          origSend(raw);
+          if (!(raw instanceof Uint8Array)) return;
+          const frame = decodeRelayFrame(raw);
+          if (frame.flags !== FLAG_DATA) return;
+          const msg = openDeviceMessage(frame.payload, e2eKey, clusterId, masterId, frame.dst);
+          if (msg.kind !== "rpc_req") return;
+          const method = String(msg.body.method ?? "");
+          if (method === "probe") {
+            probedTargets.push(frame.dst);
+            const respWire = sealDeviceMessage(
+              {
+                v: 1,
+                kind: "rpc_resp",
+                req_id: msg.req_id,
+                cluster_id: clusterId,
+                device_id: frame.dst,
+                ts_ms: now,
+                body: {
+                  ok: true,
+                  result: {
+                    device_id: frame.dst,
+                    tier: "os",
+                    os: "linux",
+                    arch: "x86_64",
+                    version: "0.11.1",
+                    capabilities: ["exec", "fs", "relay"],
+                    sandbox: { level: "personal", locked: false },
+                  },
+                },
+              },
+              e2eKey,
+              frame.dst,
+              masterId,
+            );
+            queueMicrotask(() => {
+              managerRef?.handleRelayFrame({
+                flags: FLAG_DATA,
+                src: frame.dst,
+                dst: masterId,
+                payload: respWire,
+              });
+            });
+          } else if (method === "set_sandbox") {
+            sandboxSyncTargets.push(frame.dst);
+            const params = (msg.body.params ?? {}) as Record<string, unknown>;
+            const level = typeof params.level === "string" ? params.level : "personal";
+            const respWire = sealDeviceMessage(
+              {
+                v: 1,
+                kind: "rpc_resp",
+                req_id: msg.req_id,
+                cluster_id: clusterId,
+                device_id: frame.dst,
+                ts_ms: now,
+                body: {
+                  ok: true,
+                  result: {
+                    persisted: true,
+                    sandbox: { level, locked: false },
+                  },
+                },
+              },
+              e2eKey,
+              frame.dst,
+              masterId,
+            );
+            queueMicrotask(() => {
+              managerRef?.handleRelayFrame({
+                flags: FLAG_DATA,
+                src: frame.dst,
+                dst: masterId,
+                payload: respWire,
+              });
+            });
+          }
+        };
+      }
+      return ws;
+    };
+
+    const manager = new DeviceManager({
+      store,
+      masterId: "reconcile",
+      nowMs: () => now,
+      peerSyncIntervalMs: 0,
+      staleSweepIntervalMs: 0,
+      staleOfflineMs: 95_000,
+      probeCooldownMs: 15_000,
+      fetchFn: (async (url: string | URL) => {
+        if (String(url).endsWith("/v1/peers")) {
+          return new Response(JSON.stringify(peersPayload), { status: 200 });
+        }
+        return new Response(JSON.stringify({ cluster_id: clusterId }), { status: 200 });
+      }) as unknown as typeof fetch,
+      wsFactory: wrappedWsFactory,
+      pingIntervalMs: 0,
+    });
+    managerRef = manager;
+
+    try {
+      await manager.configure(
+        {
+          clusterId,
+          masterNodeId: masterId,
+          relayUrl: "https://relay.reconcile.test:18443",
+          relaySecret: "reconcile-secret",
+          e2eKey,
+        },
+        { connect: true },
+      );
+
+      // 1. Unknown Tier 1 peer heartbeat triggers rate-limited "probe" discovery!
+      const ghostHb = {
+        v: 1 as const,
+        kind: "heartbeat" as const,
+        req_id: "hb-ghost-1",
+        cluster_id: clusterId,
+        device_id: "os-ghost",
+        ts_ms: now,
+        body: { status: "online" },
+      };
+      manager.handleDeviceMessage("os-ghost", ghostHb);
+      // Rapid second heartbeat within probeCooldownMs must NOT trigger duplicate probe
+      manager.handleDeviceMessage("os-ghost", { ...ghostHb, req_id: "hb-ghost-2" });
+      await Bun.sleep(20);
+
+      expect(probedTargets.filter((id) => id === "os-ghost").length).toBe(1);
+      const ghostTwin = manager.getDevice("os-ghost");
+      expect(ghostTwin).not.toBeNull();
+      expect(ghostTwin!.status).toBe("online");
+      expect(ghostTwin!.capabilities).toEqual(["exec", "fs", "relay"]);
+
+      // 2. Prepare devices for /v1/peers reconciliation:
+      //    - os-offline-live: locally offline with unreachable child MCU + pending sandbox, but relay_online=true
+      //    - os-stale: locally online with stale lastSeenMs (> 95s) and absent from /v1/peers, plus child MCU
+      //    - os-unknown-peer: unknown in KV, present in /v1/peers with tier="os", relay_online=true
+      manager.upsertDeviceManifest(
+        {
+          device_id: "os-offline-live",
+          tier: "os",
+          capabilities: ["exec", "relay"],
+          sandbox: { level: "personal", locked: false },
+        },
+        { status: "online" },
+      );
+      manager.upsertDeviceManifest(
+        { device_id: "mcu-recover", tier: "mcu", acts: ["read_temp"] },
+        { status: "online", route: "via_tier1", relayNodeId: "os-offline-live" },
+      );
+      manager.handleTier1Disconnect("os-offline-live");
+      await manager.setDeviceSandboxLevel("os-offline-live", "readonly");
+      expect(manager.getDevice("os-offline-live")?.status).toBe("offline");
+      expect(manager.getDevice("mcu-recover")?.status).toBe("unreachable_via_relay");
+      expect(manager.getDevice("mcu-recover")?.alertSuppressed).toBe(true);
+
+      manager.upsertDeviceManifest(
+        {
+          device_id: "os-stale",
+          tier: "os",
+          capabilities: ["exec", "relay"],
+          sandbox: { level: "personal", locked: false },
+        },
+        { status: "online" },
+      );
+      manager.upsertDeviceManifest(
+        { device_id: "mcu-stale-child", tier: "mcu", acts: ["read_temp"] },
+        { status: "online", route: "via_tier1", relayNodeId: "os-stale" },
+      );
+
+      // Advance clock past staleOfflineMs (95s)
+      now += 100_000;
+      peersPayload = {
+        peers: [
+          { cluster_id: clusterId, node_id: "os-ghost", tier: "os", relay_online: true },
+          { cluster_id: clusterId, node_id: "os-offline-live", tier: "os", relay_online: true },
+          { cluster_id: clusterId, node_id: "os-unknown-peer", tier: "os", relay_online: true },
+          { cluster_id: clusterId, node_id: "os-stale", tier: "os", relay_online: false },
+        ],
+      };
+
+      await manager.syncRelayPeers({ force: true });
+      await Bun.sleep(30);
+
+      // Unknown peer discovered via probe
+      expect(probedTargets).toContain("os-unknown-peer");
+      expect(manager.getDevice("os-unknown-peer")?.status).toBe("online");
+
+      // Offline-but-relay-online peer recovered via probe, child MCU restored, AND pending sandbox synced!
+      expect(probedTargets).toContain("os-offline-live");
+      expect(manager.getDevice("os-offline-live")?.status).toBe("online");
+      expect(manager.getDevice("mcu-recover")?.status).toBe("online");
+      expect(manager.getDevice("mcu-recover")?.alertSuppressed).toBe(false);
+      expect(sandboxSyncTargets).toContain("os-offline-live");
+      expect(manager.getDevice("os-offline-live")?.sandboxLevel).toBe("readonly");
+      expect(manager.getDevice("os-offline-live")?.sandboxSyncState).toBe("synced");
+
+      // Stale absent peer transitioned to offline & child MCU marked unreachable_via_relay
+      expect(manager.getDevice("os-stale")?.status).toBe("offline");
+      expect(manager.getDevice("mcu-stale-child")?.status).toBe("unreachable_via_relay");
+      expect(manager.getDevice("mcu-stale-child")?.alertSuppressed).toBe(true);
+
+      // 3. Heartbeat recovery restores child MCUs AND triggers pending sandbox sync!
+      await manager.setDeviceSandboxLevel("os-stale", "corp");
+      expect(manager.getDevice("os-stale")?.sandboxSyncState).toBe("pending");
+      manager.handleDeviceMessage("os-stale", {
+        v: 1,
+        kind: "heartbeat",
+        req_id: "hb-recover",
+        cluster_id: clusterId,
+        device_id: "os-stale",
+        ts_ms: now,
+        body: { status: "online" },
+      });
+      await Bun.sleep(30);
+
+      expect(manager.getDevice("os-stale")?.status).toBe("online");
+      expect(manager.getDevice("mcu-stale-child")?.status).toBe("online");
+      expect(manager.getDevice("mcu-stale-child")?.alertSuppressed).toBe(false);
+      expect(manager.getDevice("os-stale")?.sandboxLevel).toBe("corp");
+      expect(manager.getDevice("os-stale")?.sandboxSyncState).toBe("synced");
+
+      // 4. pingDevice() on an offline Tier 1 OS device while relay is connected sends a live probe and recovers it!
+      manager.handleTier1Disconnect("os-stale");
+      expect(manager.getDevice("os-stale")?.status).toBe("offline");
+      expect(manager.getDevice("mcu-stale-child")?.status).toBe("unreachable_via_relay");
+      const pingRes = await manager.pingDevice("os-stale");
+      expect(pingRes.ok).toBe(true);
+      expect(pingRes.status).toBe("online");
+      expect(manager.getDevice("os-stale")?.status).toBe("online");
+      expect(manager.getDevice("mcu-stale-child")?.status).toBe("online");
+      expect(manager.getDevice("mcu-stale-child")?.alertSuppressed).toBe(false);
+    } finally {
+      await manager.stop();
+      store.close();
+    }
+  });
+
+  test("RelayClient: close() during pending handshake settles connect() & clears timers, re-entrant close in onopen starts no timers, and loopback resolveEndpointUrl strips proxy subpaths & bare root", async () => {
+    // 1. Socket that never opens and whose close() does NOT emit onclose
+    class HangingSocket implements RelaySocket {
+      readyState = 0;
+      binaryType = "arraybuffer";
+      onopen: ((event: unknown) => void) | null = null;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      onerror: ((event: unknown) => void) | null = null;
+      onclose: ((event: { code?: number; reason?: string }) => void) | null = null;
+      closed = false;
+
+      constructor(
+        readonly url: string,
+        readonly headers: Record<string, string>,
+      ) {}
+
+      send(): void {}
+
+      close(): void {
+        this.readyState = 3;
+        this.closed = true;
+        // Deliberately do NOT invoke onclose to prove close() settles connect() itself!
+      }
+    }
+
+    const hangingSockets: HangingSocket[] = [];
+    const client = new RelayClient({
+      relayUrl: "https://relay.hang.test:18443",
+      clusterId: "c-hang",
+      nodeId: "master-hang",
+      tokenProvider: () => "neo1.tok.sig",
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ cluster_id: "c-hang" }), { status: 200 })) as unknown as typeof fetch,
+      wsFactory: (url, headers) => {
+        const ws = new HangingSocket(url, headers);
+        hangingSockets.push(ws);
+        return ws;
+      },
+      connectTimeoutMs: 60_000,
+      pingIntervalMs: 50,
+    });
+
+    const connectPromise = client.connect();
+    await Bun.sleep(15);
+    expect(hangingSockets.length).toBe(2);
+    const internals = client as unknown as {
+      relayConnectTimer: unknown;
+      signalConnectTimer: unknown;
+      connectInFlight: unknown;
+    };
+    expect(internals.relayConnectTimer).not.toBeNull();
+    expect(internals.signalConnectTimer).not.toBeNull();
+
+    client.close();
+    await expect(connectPromise).rejects.toThrow("RelayClient closed");
+    expect(internals.relayConnectTimer).toBeNull();
+    expect(internals.signalConnectTimer).toBeNull();
+    expect(internals.connectInFlight).toBeNull();
+    expect(client.getState()).toBe("closed");
+    expect(hangingSockets.every((s) => s.closed)).toBe(true);
+
+    // 2. ws.onerror during handshake clears relayConnectTimer immediately
+    let errSocket: HangingSocket | null = null;
+    const errClient = new RelayClient({
+      relayUrl: "https://relay.err.test:18443",
+      clusterId: "c-err",
+      nodeId: "master-err",
+      tokenProvider: () => "neo1.tok.sig",
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ cluster_id: "c-err" }), { status: 200 })) as unknown as typeof fetch,
+      wsFactory: (url, headers) => {
+        const ws = new HangingSocket(url, headers);
+        if (url.endsWith("/v1/relay")) {
+          errSocket = ws;
+        }
+        return ws;
+      },
+      connectTimeoutMs: 60_000,
+      pingIntervalMs: 0,
+    });
+    const errConnect = errClient.connect();
+    await Bun.sleep(15);
+    const errInternals = errClient as unknown as { relayConnectTimer: unknown };
+    expect(errInternals.relayConnectTimer).not.toBeNull();
+    errSocket!.onerror?.({});
+    await expect(errConnect).rejects.toThrow("Relay WebSocket connection failed");
+    expect(errInternals.relayConnectTimer).toBeNull();
+    errClient.close();
+
+    // 3. Re-entrant close() inside onStateChange("connected") starts NO ping or stability timers
+    let reentrantClient!: RelayClient;
+    reentrantClient = new RelayClient({
+      relayUrl: "https://relay.reentrant.test:18443",
+      clusterId: "c-reentrant",
+      nodeId: "master-reentrant",
+      tokenProvider: () => "neo1.tok.sig",
+      fetchFn: (async () =>
+        new Response(JSON.stringify({ cluster_id: "c-reentrant" }), { status: 200 })) as unknown as typeof fetch,
+      wsFactory: (url, headers) => {
+        const ws = new MockRelaySocket(url, headers);
+        queueMicrotask(() => {
+          if (!ws.closed) ws.open();
+        });
+        return ws;
+      },
+      pingIntervalMs: 20,
+      stabilityWindowMs: 5_000,
+      onStateChange: (state) => {
+        if (state === "connected") {
+          reentrantClient.close();
+        }
+      },
+    });
+    await expect(reentrantClient.connect()).rejects.toThrow("RelayClient closed");
+    const reInternals = reentrantClient as unknown as {
+      pingTimer: unknown;
+      relayStabilityTimer: unknown;
+      signalPingTimer: unknown;
+    };
+    expect(reInternals.pingTimer).toBeNull();
+    expect(reInternals.relayStabilityTimer).toBeNull();
+    expect(reInternals.signalPingTimer).toBeNull();
+
+    // 4. Loopback resolveEndpointUrl ignores reverse-proxy subpath (/relay/v1/relay) and bare "/" across 127.0.0.0/8, localhost, [::1]
+    const loopbackCases = [
+      {
+        base: "http://127.0.0.1:18443",
+        bootstrap: {
+          relay_ws_url: "wss://neo.1inch.cn/relay/v1/relay",
+          signal_ws_url: "wss://neo.1inch.cn/relay/v1/signal",
+        },
+        expectRelay: "ws://127.0.0.1:18443/v1/relay",
+        expectSignal: "ws://127.0.0.1:18443/v1/signal",
+      },
+      {
+        base: "http://127.0.0.2:18443",
+        bootstrap: {
+          relay_ws_url: "wss://neo.1inch.cn/",
+          signal_ws_url: "/",
+        },
+        expectRelay: "ws://127.0.0.2:18443/v1/relay",
+        expectSignal: "ws://127.0.0.2:18443/v1/signal",
+      },
+      {
+        base: "http://[::1]:18443",
+        bootstrap: {
+          relay_ws_url: "/proxy/v1/relay",
+          signal_ws_url: "/proxy/v1/signal",
+        },
+        expectRelay: "ws://[::1]:18443/v1/relay",
+        expectSignal: "ws://[::1]:18443/v1/signal",
+      },
+    ];
+
+    for (const tc of loopbackCases) {
+      const seenUrls: string[] = [];
+      const lbClient = new RelayClient({
+        relayUrl: tc.base,
+        clusterId: "c-lb",
+        nodeId: "master-lb",
+        tokenProvider: () => "neo1.tok.sig",
+        fetchFn: (async () =>
+          new Response(JSON.stringify({ cluster_id: "c-lb", ...tc.bootstrap }), {
+            status: 200,
+          })) as unknown as typeof fetch,
+        wsFactory: (url, headers) => {
+          seenUrls.push(url);
+          const ws = new MockRelaySocket(url, headers);
+          queueMicrotask(() => {
+            if (!ws.closed) ws.open();
+          });
+          return ws;
+        },
+        pingIntervalMs: 0,
+      });
+      try {
+        await lbClient.connect();
+        expect(seenUrls).toContain(tc.expectRelay);
+        expect(seenUrls).toContain(tc.expectSignal);
+      } finally {
+        lbClient.close();
+      }
+    }
+  });
+
+  test("DeviceManager: LAN devices are NOT swept offline by syncRelayPeers, reconnect grace window prevents mass flaps, forced syncs coalesce, and offline LAN pingDevice recovers child MCUs", async () => {
+    const store = Store.memory();
+    const clusterId = "cluster-lan-guard";
+    const masterId = "master-lan-guard";
+    const e2eKey = "lan-guard-e2e-key";
+    let now = 1_700_000_000_000;
+    let peersFetchCount = 0;
+    let lanRpcCalls = 0;
+
+    const { wsFactory } = makeMockSockets();
+    const manager = new DeviceManager({
+      store,
+      masterId: "lan-guard",
+      nowMs: () => now,
+      peerSyncIntervalMs: 15_000,
+      staleSweepIntervalMs: 0,
+      staleOfflineMs: 95_000,
+      reconnectGraceMs: 30_000,
+      fetchFn: (async (url: string | URL) => {
+        const u = String(url);
+        if (u.endsWith("/v1/peers")) {
+          peersFetchCount += 1;
+          await Bun.sleep(15);
+          return new Response(JSON.stringify({ peers: [] }), { status: 200 });
+        }
+        if (u.endsWith("/rpc")) {
+          lanRpcCalls += 1;
+          return new Response(JSON.stringify({ ok: true, result: { entries: [] } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ cluster_id: clusterId }), { status: 200 });
+      }) as unknown as typeof fetch,
+      wsFactory,
+      pingIntervalMs: 0,
+    });
+
+    try {
+      await manager.configure(
+        {
+          clusterId,
+          masterNodeId: masterId,
+          relayUrl: "https://relay.lan-guard.test:18443",
+          relaySecret: "lan-guard-secret",
+          e2eKey,
+        },
+        { connect: true },
+      );
+
+      // Register both a LAN-routed Tier 1 and a relay-routed Tier 1 with old lastSeenMs (> 95s ago)
+      const oldMs = now - 120_000;
+      const lanTwin = manager.upsertDeviceManifest(
+        { device_id: "os-lan-only", tier: "os", capabilities: ["exec", "fs", "relay"] },
+        { status: "online", route: "lan", lanUrl: "http://192.168.1.99:8787" },
+      );
+      manager.saveDevice({ ...lanTwin, lastSeenMs: oldMs, lastSeenAt: new Date(oldMs).toISOString() });
+
+      const relayTwin = manager.upsertDeviceManifest(
+        { device_id: "os-relay-stale", tier: "os", capabilities: ["exec"] },
+        { status: "online", route: "relay" },
+      );
+      manager.saveDevice({ ...relayTwin, lastSeenMs: oldMs, lastSeenAt: new Date(oldMs).toISOString() });
+
+      // 1. Within reconnectGraceMs (30s after relay connect): stale sweep is skipped!
+      await Bun.sleep(25); // let initial onStateChange("connected") forced sync settle
+      peersFetchCount = 0;
+      await Promise.all([
+        manager.syncRelayPeers({ force: true }),
+        manager.syncRelayPeers({ force: true }),
+        manager.syncRelayPeers({ force: true }),
+        manager.syncRelayPeers({ force: true }),
+      ]);
+      // Forced sync coalescing: 4 parallel forced calls issue ONLY 1 /v1/peers request!
+      expect(peersFetchCount).toBe(1);
+      // Both devices remain online during grace window
+      expect(manager.getDevice("os-lan-only")?.status).toBe("online");
+      expect(manager.getDevice("os-relay-stale")?.status).toBe("online");
+
+      // 2. Advance past reconnectGraceMs (30s): relay-routed stale device IS swept offline,
+      //    but LAN-routed Tier 1 device MUST NOT be swept offline!
+      now += 35_000;
+      await manager.syncRelayPeers({ force: true });
+      expect(manager.getDevice("os-relay-stale")?.status).toBe("offline");
+      expect(manager.getDevice("os-lan-only")?.status).toBe("online");
+
+      // 3. Successful LAN RPC updates lastSeenMs
+      const rpcRes = await manager.invoke("os-lan-only", { action: "fs_list", params: {} });
+      expect(rpcRes.status).toBe("ok");
+      expect(manager.getDevice("os-lan-only")?.lastSeenMs).toBe(now);
+
+      // 4. Offline LAN recovery via pingDevice even when relay client is disconnected
+      manager.upsertDeviceManifest(
+        { device_id: "mcu-lan-child", tier: "mcu", acts: ["read_temp"] },
+        { status: "online", route: "via_tier1", relayNodeId: "os-lan-only" },
+      );
+      manager.handleTier1Disconnect("os-lan-only");
+      expect(manager.getDevice("os-lan-only")?.status).toBe("offline");
+      expect(manager.getDevice("mcu-lan-child")?.status).toBe("unreachable_via_relay");
+
+      // Disconnect relay completely so only LAN path is available
+      manager.getRelayClient()?.close();
+      expect(manager.getRelayClient()?.isRelayConnected()).toBe(false);
+
+      now += 5_000;
+      const beforeLanCalls = lanRpcCalls;
+      const pingRes = await manager.pingDevice("os-lan-only");
+      expect(pingRes.ok).toBe(true);
+      expect(pingRes.status).toBe("online");
+      expect(lanRpcCalls).toBe(beforeLanCalls + 1);
+      expect(manager.getDevice("os-lan-only")?.status).toBe("online");
+      expect(manager.getDevice("os-lan-only")?.lastSeenMs).toBe(now);
+      expect(manager.getDevice("mcu-lan-child")?.status).toBe("online");
+      expect(manager.getDevice("mcu-lan-child")?.alertSuppressed).toBe(false);
+    } finally {
+      await manager.stop();
+      store.close();
+    }
+  });
+
+  test("DeviceManager: restoreChildMcusForParent enforces cluster isolation, restores via backup & re-enrolled parent, preserves sleeping MCU without flushing queue, and backs off unsupported probes", async () => {
+    const store = Store.memory();
+    const clusterId = "cluster-mcu-edge";
+    const masterId = "master-mcu-edge";
+    const e2eKey = "mcu-edge-e2e-key";
+    let now = 1_700_000_000_000;
+    const probedTargets: string[] = [];
+    const sentMcuDownlinks: string[] = [];
+    let managerRef: DeviceManager | null = null;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+
+    const { wsFactory } = makeMockSockets();
+    const wrappedWsFactory = (url: string, headers: Record<string, string>) => {
+      const ws = wsFactory(url, headers);
+      if (url.endsWith("/v1/relay")) {
+        const origSend = ws.send.bind(ws);
+        ws.send = (raw) => {
+          origSend(raw);
+          if (!(raw instanceof Uint8Array)) return;
+          const frame = decodeRelayFrame(raw);
+          if (frame.flags !== FLAG_DATA) return;
+          const msg = openDeviceMessage(frame.payload, e2eKey, clusterId, masterId, frame.dst);
+          if (msg.kind === "relay_envelope") {
+            sentMcuDownlinks.push(String(msg.body.target_mcu_id ?? ""));
+            return;
+          }
+          if (msg.kind === "rpc_req" && msg.body.method === "probe") {
+            probedTargets.push(frame.dst);
+            if (frame.dst === "os-legacy-noprobe") {
+              const respWire = sealDeviceMessage(
+                {
+                  v: 1,
+                  kind: "rpc_resp",
+                  req_id: msg.req_id,
+                  cluster_id: clusterId,
+                  device_id: frame.dst,
+                  ts_ms: now,
+                  body: { ok: false, error: "unsupported RPC method: probe" },
+                },
+                e2eKey,
+                frame.dst,
+                masterId,
+              );
+              queueMicrotask(() => {
+                managerRef?.handleRelayFrame({
+                  flags: FLAG_DATA,
+                  src: frame.dst,
+                  dst: masterId,
+                  payload: respWire,
+                });
+              });
+            }
+          }
+        };
+      }
+      return ws;
+    };
+
+    const manager = new DeviceManager({
+      store,
+      masterId: "mcu-edge",
+      nowMs: () => now,
+      peerSyncIntervalMs: 0,
+      staleSweepIntervalMs: 0,
+      reconnectGraceMs: 0,
+      probeCooldownMs: 15_000,
+      fetchFn: (async (url: string | URL) => {
+        if (String(url).endsWith("/v1/peers")) {
+          return new Response(
+            JSON.stringify({
+              peers: [
+                { cluster_id: clusterId, node_id: "os-legacy-noprobe", tier: "os", relay_online: true },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ cluster_id: clusterId }), { status: 200 });
+      }) as unknown as typeof fetch,
+      wsFactory: wrappedWsFactory,
+      pingIntervalMs: 0,
+    });
+    managerRef = manager;
+
+    try {
+      await manager.configure(
+        {
+          clusterId,
+          masterNodeId: masterId,
+          relayUrl: "https://relay.mcu-edge.test:18443",
+          relaySecret: "mcu-edge-secret",
+          e2eKey,
+        },
+        { connect: true },
+      );
+
+      // 1. Sleeping MCU with queued command preserves "sleeping" across parent disconnect/reconnect without flushing!
+      manager.upsertDeviceManifest({ device_id: "os-primary", tier: "os", capabilities: ["relay"] }, { status: "online" });
+      manager.upsertDeviceManifest({ device_id: "os-backup", tier: "os", capabilities: ["relay"] }, { status: "offline" });
+      manager.upsertDeviceManifest(
+        { device_id: "mcu-sleep", tier: "mcu", acts: ["read_temp"] },
+        { status: "sleeping", route: "via_tier1", relayNodeId: "os-primary", backupRelayNodeIds: ["os-backup"] },
+      );
+      const qRes = await manager.invoke("mcu-sleep", { action: "read_temp", params: {} });
+      expect(qRes.status).toBe("queued");
+      expect(manager.getDevice("mcu-sleep")?.pendingQueue.length).toBe(1);
+
+      // Cross-cluster MCU with same relayNodeId MUST NOT be restored by clusterId's Tier 1 reconnect
+      const foreignMcu = manager.upsertDeviceManifest(
+        { device_id: "mcu-foreign", tier: "mcu", acts: ["read_temp"] },
+        { status: "unreachable_via_relay", route: "via_tier1", relayNodeId: "os-primary" },
+      );
+      manager.saveDevice({ ...foreignMcu, clusterId: "other-cluster", alertSuppressed: true });
+
+      // Online MCU bound to primary + backup
+      manager.upsertDeviceManifest(
+        { device_id: "mcu-backup-test", tier: "mcu", acts: ["read_temp"] },
+        { status: "online", route: "via_tier1", relayNodeId: "os-primary", backupRelayNodeIds: ["os-backup"] },
+      );
+
+      manager.handleTier1Disconnect("os-primary");
+      expect(manager.getDevice("mcu-sleep")?.status).toBe("unreachable_via_relay");
+      expect(manager.getDevice("mcu-backup-test")?.status).toBe("unreachable_via_relay");
+
+      // Backup Tier 1 comes online via manifest -> restores BOTH mcu-backup-test (-> online) and mcu-sleep (-> sleeping, NO queue flush!)
+      manager.handleDeviceMessage("os-backup", {
+        v: 1,
+        kind: "manifest",
+        req_id: "m-backup",
+        cluster_id: clusterId,
+        device_id: "os-backup",
+        ts_ms: now,
+        body: { device_id: "os-backup", tier: "os", capabilities: ["relay"] },
+      });
+      await Bun.sleep(20);
+
+      expect(manager.getDevice("mcu-backup-test")?.status).toBe("online");
+      expect(manager.getDevice("mcu-backup-test")?.relayNodeId).toBe("os-backup");
+      expect(manager.getDevice("mcu-sleep")?.status).toBe("sleeping");
+      expect(manager.getDevice("mcu-sleep")?.alertSuppressed).toBe(false);
+      expect(manager.getDevice("mcu-sleep")?.pendingQueue.length).toBe(1);
+      expect(sentMcuDownlinks).not.toContain("mcu-sleep");
+      // Cross-cluster MCU remained untouched!
+      expect(manager.getDevice("mcu-foreign")?.status).toBe("unreachable_via_relay");
+
+      // 2. Re-enrolled parent (after removeDevice -> prevTwin === null) restores orphaned unreachable_via_relay MCU
+      manager.upsertDeviceManifest({ device_id: "os-rejoin", tier: "os", capabilities: ["relay"] }, { status: "online" });
+      manager.upsertDeviceManifest(
+        { device_id: "mcu-orphan", tier: "mcu", acts: ["read_temp"] },
+        { status: "online", route: "via_tier1", relayNodeId: "os-rejoin" },
+      );
+      expect(manager.removeDevice("os-rejoin")).toBe(true);
+      expect(manager.getDevice("os-rejoin")).toBeNull();
+      expect(manager.getDevice("mcu-orphan")?.status).toBe("unreachable_via_relay");
+
+      manager.handleDeviceMessage("os-rejoin", {
+        v: 1,
+        kind: "manifest",
+        req_id: "m-rejoin",
+        cluster_id: clusterId,
+        device_id: "os-rejoin",
+        ts_ms: now,
+        body: { device_id: "os-rejoin", tier: "os", capabilities: ["relay"] },
+      });
+      expect(manager.getDevice("os-rejoin")?.status).toBe("online");
+      expect(manager.getDevice("mcu-orphan")?.status).toBe("online");
+      expect(manager.getDevice("mcu-orphan")?.alertSuppressed).toBe(false);
+
+      // 3. Unknown legacy peer replying `unsupported RPC method: probe` gets backed off (60s), NOT re-probed after 15s!
+      await Bun.sleep(25); // let initial sync probe finish
+      const probesAfterFirst = probedTargets.filter((id) => id === "os-legacy-noprobe").length;
+      expect(probesAfterFirst).toBe(1);
+
+      now += 20_000; // past normal 15s cooldown, still inside 60s unsupported backoff
+      await manager.syncRelayPeers({ force: true });
+      await Bun.sleep(20);
+      expect(probedTargets.filter((id) => id === "os-legacy-noprobe").length).toBe(1);
+
+      now += 45_000; // now >= 65s since failure -> allowed again
+      await manager.syncRelayPeers({ force: true });
+      await Bun.sleep(20);
+      expect(probedTargets.filter((id) => id === "os-legacy-noprobe").length).toBe(2);
+
+      // 4. Synchronous 0x81 ErrOffline triggered inside sendData produces ZERO unhandled rejections
+      const client = manager.getRelayClient()!;
+      const origSendData = client.sendData.bind(client);
+      client.sendData = (dst) => {
+        manager.handleRelayFrame({
+          flags: FLAG_DATA,
+          src: "noop",
+          dst: masterId,
+          payload: new Uint8Array(0),
+        });
+        // Trigger synchronous peer disconnect rejecting waiter before sendData even returns!
+        manager.handleTier1Disconnect(dst, "sync 0x81");
+        return false;
+      };
+      const syncRejectRes = await manager.invoke("os-rejoin", { action: "exec", params: { program: "true" } });
+      expect(syncRejectRes.status).toBe("rejected");
+      client.sendData = origSendData;
+      await Bun.sleep(20);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      await manager.stop();
+      store.close();
+    }
+  });
 });

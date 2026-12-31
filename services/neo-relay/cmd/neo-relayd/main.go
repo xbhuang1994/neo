@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -53,12 +54,13 @@ func runDaemon() {
 	rateBPS := envInt64("NEO_RELAY_RATE_BPS", hub.DefaultNodeRateBPS)
 	nodeBurst := envInt64("NEO_RELAY_NODE_BURST_BYTES", hub.DefaultNodeBurstBytes)
 	clusterRateBPS := envInt64("NEO_RELAY_CLUSTER_RATE_BPS", hub.DefaultClusterRateBPS)
+	clusterBurst := envInt64("NEO_RELAY_CLUSTER_BURST_BYTES", hub.DefaultClusterBurstBytes)
 	clusterMaxPeers := int(envInt64("NEO_RELAY_CLUSTER_MAX_PEERS", int64(hub.DefaultMaxPeersPerCluster)))
 	penaltyWinSec := envInt64("NEO_RELAY_PENALTY_WINDOW_SEC", 60)
 	penaltyBytes := envInt64("NEO_RELAY_PENALTY_WINDOW_BYTES", hub.DefaultPenaltyThresholdBytes)
 	penaltyRateBPS := envInt64("NEO_RELAY_PENALTY_RATE_BPS", hub.DefaultPenaltyRateBPS)
 	penaltyDur := envDuration("NEO_RELAY_PENALTY_DURATION", hub.DefaultPenaltyDuration)
-	maxFrame := int(envInt64("NEO_RELAY_MAX_FRAME_BYTES", 1<<20))
+	maxFrame := int(envInt64("NEO_RELAY_MAX_FRAME_BYTES", 8<<20))
 	punchTimeoutMs := int(envInt64("NEO_PUNCH_TIMEOUT_MS", 2500))
 	dlCacheDir := envOr("NEO_RELAY_DL_CACHE_DIR", enroll.DefaultDLCacheDir)
 	releaseBaseURL := envOr("NEO_RELAY_RELEASE_BASE_URL", enroll.DefaultReleaseBaseURL)
@@ -78,7 +80,7 @@ func runDaemon() {
 		NodeRateBPS:           rateBPS,
 		NodeBurstBytes:        nodeBurst,
 		ClusterRateBPS:        clusterRateBPS,
-		ClusterBurstBytes:     hub.DefaultClusterBurstBytes,
+		ClusterBurstBytes:     clusterBurst,
 		MaxPeersPerCluster:    clusterMaxPeers,
 		PenaltyWindow:         time.Duration(penaltyWinSec) * time.Second,
 		PenaltyThresholdBytes: penaltyBytes,
@@ -141,24 +143,44 @@ func runDaemon() {
 		}
 	}()
 
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		log.Fatalf("failed to listen on %s: %v", listenAddr, err)
+	}
+	defer ln.Close()
+
 	httpSrv := &http.Server{
 		Addr:              listenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	closeAllDone := make(chan struct{})
+	httpSrv.RegisterOnShutdown(func() {
+		defer close(closeAllDone)
+		h.CloseAll(1001, "going away")
+	})
+
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		// Shutdown closes the listener FIRST (stopping new accepts) and invokes RegisterOnShutdown
+		// to close active WebSockets with 1001 in parallel with draining in-flight HTTP requests.
 		_ = httpSrv.Shutdown(shCtx)
+		<-closeAllDone
+		// Final sweep for any WebSocket that finished Hijack during Shutdown drain.
+		h.CloseAll(1001, "going away")
 	}()
 
-	log.Printf("neo-relayd HTTP/WS listening on %s (public_url=%s, dl_cache=%s, node_rate=%dB/s, penalty=%dB/%ds->%dB/s for %s)",
-		listenAddr, publicURL, dlCacheDir, rateBPS, penaltyBytes, penaltyWinSec, penaltyRateBPS, penaltyDur)
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	log.Printf("neo-relayd HTTP/WS listening on %s (public_url=%s, dl_cache=%s, max_frame=%dB, node_rate=%dB/s, node_burst=%dB, cluster_burst=%dB, penalty=%dB/%ds->%dB/s for %s)",
+		ln.Addr().String(), publicURL, dlCacheDir, maxFrame, rateBPS, nodeBurst, clusterBurst, penaltyBytes, penaltyWinSec, penaltyRateBPS, penaltyDur)
+	if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("http server failed: %v", err)
 	}
+	<-shutdownDone
 }
 
 func runTokenCmd(args []string) error {

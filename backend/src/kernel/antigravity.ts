@@ -632,8 +632,12 @@ function statusReason(status: number): string {
       return "Unauthorized";
     case 405:
       return "Method Not Allowed";
-    default:
+    case 413:
       return "Payload Too Large";
+    case 500:
+      return "Internal Server Error";
+    default:
+      return "Error";
   }
 }
 
@@ -881,10 +885,21 @@ function serveConnection(socket: net.Socket, routes: ServerRoutes): void {
           return;
         }
       }
+    } catch (err) {
+      process.stderr.write(`[neo-agent] Antigravity host server error: ${errorMessage(err)}\n`);
+      if (!closed && !socket.destroyed) {
+        await writeHttpResponse(socket, 500, { error: errorMessage(err) }).catch(() => {});
+      }
+      closed = true;
+      if (!socket.destroyed) {
+        socket.end();
+      }
     } finally {
       processing = false;
       if (!closed && dirty) {
-        void drain();
+        void drain().catch((err) => {
+          process.stderr.write(`[neo-agent] Antigravity host drain error: ${errorMessage(err)}\n`);
+        });
       }
     }
   };
@@ -895,7 +910,9 @@ function serveConnection(socket: net.Socket, routes: ServerRoutes): void {
     totalLen += chunk.length;
     dirty = true;
     if (!processing) {
-      void drain();
+      void drain().catch((err) => {
+        process.stderr.write(`[neo-agent] Antigravity host drain error: ${errorMessage(err)}\n`);
+      });
     }
   });
 
@@ -935,6 +952,11 @@ export async function startHostServer(
       server.off("error", onError);
       resolve();
     });
+  });
+
+  // Persistent post-bind error handler so socket/server errors cannot crash the process.
+  server.on("error", (err: Error) => {
+    process.stderr.write(`[neo-agent] Antigravity host server socket error: ${err.message}\n`);
   });
 
   const addr = server.address();

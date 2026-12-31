@@ -912,6 +912,7 @@ async function writeResponse(
   keep: boolean,
   headOnly: boolean,
   writeTimeoutMs: number,
+  keepAliveTimeoutSec: number = Math.max(1, Math.floor(HEAD_TIMEOUT_MS / 1000) - 2),
 ): Promise<boolean> {
   const noBodyStatus = response.status === 204 || response.status === 304;
   let head = noBodyStatus
@@ -921,7 +922,9 @@ async function writeResponse(
     const [name, value] = response.headers[i];
     head += `${name}: ${value}\r\n`;
   }
-  head += keep ? "connection: keep-alive\r\n\r\n" : "connection: close\r\n\r\n";
+  head += keep
+    ? `connection: keep-alive\r\nkeep-alive: timeout=${keepAliveTimeoutSec}\r\n\r\n`
+    : "connection: close\r\n\r\n";
 
   const headBytes = textEncoder.encode(head);
   if (headOnly || noBodyStatus || response.body.byteLength === 0) {
@@ -1007,7 +1010,15 @@ async function serveConnection(
         handlerFailed = true;
       }
       const keep = read.keep && !handlerFailed && !stop.isStopped;
-      const wrote = await writeResponse(socket, response, keep, headOnly, config.writeTimeoutMs);
+      const keepAliveTimeoutSec = Math.max(1, Math.floor(config.headTimeoutMs / 1000) - 2);
+      const wrote = await writeResponse(
+        socket,
+        response,
+        keep,
+        headOnly,
+        config.writeTimeoutMs,
+        keepAliveTimeoutSec,
+      );
       if (!wrote || !keep) {
         reader.detach();
         if (wrote) {

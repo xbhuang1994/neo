@@ -8,6 +8,7 @@ Description=Neo Tier 1 OS Agent (cluster %i)
 After=network-online.target
 Wants=network-online.target
 PartOf=neo-agent-slice@%i.slice
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -33,7 +34,7 @@ ExecStart=/usr/local/bin/neo-agent-os \
   --ota-cache-dir /var/lib/neo-agent/%i/ota \
   $NEO_EXTRA_ARGS
 
-Restart=on-failure
+Restart=always
 RestartSec=5
 KillMode=control-group
 TimeoutStopSec=30

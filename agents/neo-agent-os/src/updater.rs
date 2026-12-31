@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
-pub const HEALTHY_COMMIT_WINDOW_SECS: u64 = 15;
+pub const HEALTHY_COMMIT_WINDOW_SECS: u64 = 60;
 pub const MAX_UPDATE_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 pub const UPDATE_DOWNLOAD_TIMEOUT_SECS: u64 = 120;
 const GITHUB_RELEASE_BASE: &str = "https://github.com/xbhuang1994/neo/releases/download";
@@ -59,6 +59,7 @@ impl Default for RollbackState {
 pub enum RollbackAction {
     None,
     Committed,
+    #[allow(dead_code)]
     RolledBack,
 }
 
@@ -69,22 +70,54 @@ pub struct UpdaterManager {
 
 impl UpdaterManager {
     pub fn load_or_init(state_path: &Path) -> Result<Self, String> {
+        let mut needs_reset_save = false;
         let state = if state_path.exists() {
-            let raw = std::fs::read_to_string(state_path)
-                .map_err(|e| format!("failed to read updater state: {e}"))?;
-            serde_json::from_str(&raw)
-                .map_err(|e| format!("invalid updater state JSON: {e}"))?
+            match std::fs::read_to_string(state_path) {
+                Ok(raw) => match serde_json::from_str::<RollbackState>(&raw) {
+                    Ok(parsed) => parsed,
+                    Err(e) => {
+                        eprintln!(
+                            "[updater] warning: updater state {} is corrupted ({e}); resetting to clean state",
+                            state_path.display()
+                        );
+                        needs_reset_save = true;
+                        RollbackState::default()
+                    }
+                },
+                Err(e) => {
+                    eprintln!(
+                        "[updater] warning: failed to read updater state {} ({e}); resetting to clean state",
+                        state_path.display()
+                    );
+                    needs_reset_save = true;
+                    RollbackState::default()
+                }
+            }
         } else {
             RollbackState::default()
         };
-        Ok(Self {
+        let mgr = Self {
             state_path: state_path.to_path_buf(),
             state,
-        })
+        };
+        if needs_reset_save {
+            if let Err(e) = mgr.save() {
+                eprintln!(
+                    "[updater] warning: failed to persist reset updater state {}: {e}",
+                    state_path.display()
+                );
+            }
+        }
+        Ok(mgr)
     }
 
     pub fn state(&self) -> &RollbackState {
         &self.state
+    }
+
+    #[allow(dead_code)]
+    pub fn is_pending_boot(&self) -> bool {
+        self.state.status == BootStatus::PendingBoot
     }
 
     fn save(&self) -> Result<(), String> {
@@ -92,7 +125,55 @@ impl UpdaterManager {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let data = serde_json::to_string_pretty(&self.state).map_err(|e| e.to_string())?;
-        std::fs::write(&self.state_path, data).map_err(|e| e.to_string())
+        let file_name = self
+            .state_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("updater-state.json");
+        let tmp_path = self.state_path.with_file_name(format!(
+            ".{file_name}.tmp.{}.{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        if let Err(e) = std::fs::write(&tmp_path, &data) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("failed to write temp updater state: {e}"));
+        }
+        #[cfg(windows)]
+        {
+            if let Err(rename_err) = std::fs::rename(&tmp_path, &self.state_path) {
+                let _ = std::fs::remove_file(&self.state_path);
+                if let Err(e2) = std::fs::rename(&tmp_path, &self.state_path) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(format!(
+                        "failed to commit updater state (first: {rename_err}, retry: {e2})"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            if let Err(e) = std::fs::rename(&tmp_path, &self.state_path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("failed to commit updater state: {e}"));
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(any(unix, test))]
+    pub(crate) fn commit_host_binary(
+        &mut self,
+        current_version: &str,
+        host_exe: &Path,
+    ) -> Result<(), String> {
+        self.state.status = BootStatus::Idle;
+        self.state.current_version = current_version.to_string();
+        self.state.candidate_version = None;
+        self.state.pending_since_unix = None;
+        self.state.active_binary_path = Some(host_exe.to_string_lossy().into_owned());
+        self.save()
     }
 
     /// Verifies an OTA package signature and stages a `pending_boot` update state.
@@ -142,30 +223,27 @@ impl UpdaterManager {
         self.save()
     }
 
-    /// Called when healthy relay connection is established. If within 15s of `pending_boot`,
-    /// commits the boot (`Idle`); if the 15s window already elapsed, performs rollback.
+    /// Called when a healthy relay WebSocket connection is established. Once connected,
+    /// commits any `PendingBoot` update (`Idle`) regardless of how long initial network
+    /// bring-up took; crash-loop boot timeout rollback is handled on startup by
+    /// `maybe_handoff_or_rollback_on_boot`.
     pub fn on_healthy_connect(
         &mut self,
-        elapsed_since_boot: Duration,
+        _elapsed_since_boot: Duration,
     ) -> Result<RollbackAction, String> {
         if self.state.status != BootStatus::PendingBoot {
             return Ok(RollbackAction::None);
         }
-        if elapsed_since_boot <= Duration::from_secs(HEALTHY_COMMIT_WINDOW_SECS) {
-            if let Some(cand) = self.state.candidate_version.take() {
-                self.state.current_version = cand;
-            }
-            self.state.status = BootStatus::Idle;
-            self.state.pending_since_unix = None;
-            self.save()?;
-            Ok(RollbackAction::Committed)
-        } else {
-            self.rollback()?;
-            Ok(RollbackAction::RolledBack)
+        if let Some(cand) = self.state.candidate_version.take() {
+            self.state.current_version = cand;
         }
+        self.state.status = BootStatus::Idle;
+        self.state.pending_since_unix = None;
+        self.save()?;
+        Ok(RollbackAction::Committed)
     }
 
-    /// Called if healthy reconnect does not succeed within 15s.
+    /// Called if healthy reconnect does not succeed within `HEALTHY_COMMIT_WINDOW_SECS`.
     pub fn rollback(&mut self) -> Result<(), String> {
         if let (Some(prev), Some(active)) = (
             self.state.previous_binary_path.as_deref(),
@@ -174,19 +252,113 @@ impl UpdaterManager {
             let prev_p = Path::new(prev);
             let active_p = Path::new(active);
             if prev_p.exists() {
-                std::fs::copy(prev_p, active_p)
-                    .map_err(|e| format!("rollback copy failed: {e}"))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(active_p, std::fs::Permissions::from_mode(0o755));
+                if let Err(e) = replace_binary_atomically_for_rollback(prev_p, active_p) {
+                    eprintln!(
+                        "[updater] rollback failed restoring {} -> {}: {e}",
+                        prev_p.display(),
+                        active_p.display()
+                    );
+                    return Err(e);
                 }
+            } else {
+                eprintln!(
+                    "[updater] warning: rollback backup binary missing at {}",
+                    prev_p.display()
+                );
             }
         }
         self.state.status = BootStatus::RolledBack;
         self.state.candidate_version = None;
         self.state.pending_since_unix = None;
         self.save()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_rollback_failed_path(active_p: &Path, pid: u32, nanos: u128) -> PathBuf {
+    PathBuf::from(format!("{}.failed.{pid}.{nanos}", active_p.to_string_lossy()))
+}
+
+#[cfg(any(windows, test))]
+fn cleanup_windows_stale_failed_binaries(exe: &Path) {
+    let Some(parent) = exe.parent() else {
+        return;
+    };
+    let Some(exe_name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let exact_legacy = format!("{exe_name}.failed");
+    let unique_prefix = format!("{exe_name}.failed.");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == exact_legacy || name_str.starts_with(&unique_prefix) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn replace_binary_atomically_for_rollback(prev_p: &Path, active_p: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = active_p.parent().unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("rollback create_dir_all failed: {e}"))?;
+        let file_name = active_p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("neo-agent-os");
+        let tmp_path = parent.join(format!(
+            ".{file_name}.rollback.tmp.{}.{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let res = std::fs::copy(prev_p, &tmp_path)
+            .and_then(|_| {
+                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+            })
+            .and_then(|_| std::fs::rename(&tmp_path, active_p));
+        if let Err(e) = res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("atomic rollback replace failed: {e}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(parent) = active_p.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("rollback create_dir_all failed: {e}"))?;
+        }
+        let failed_path =
+            windows_rollback_failed_path(active_p, std::process::id(), now_unix_nanos());
+        let mut renamed_failed = false;
+        if active_p.exists() {
+            let _ = std::fs::remove_file(&failed_path);
+            if std::fs::rename(active_p, &failed_path).is_ok() {
+                renamed_failed = true;
+            }
+        }
+        if let Err(e) = std::fs::copy(prev_p, active_p) {
+            if renamed_failed {
+                let _ = std::fs::rename(&failed_path, active_p);
+            }
+            return Err(format!("rollback copy failed: {e}"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        std::fs::copy(prev_p, active_p).map_err(|e| format!("rollback copy failed: {e}"))?;
+        Ok(())
     }
 }
 
@@ -198,13 +370,23 @@ struct ParsedSemver {
     pre: Vec<String>,
 }
 
-fn parse_semver(raw: &str) -> Option<ParsedSemver> {
-    let trimmed = raw.trim();
-    let no_v = trimmed
-        .strip_prefix('v')
-        .or_else(|| trimmed.strip_prefix('V'))
-        .unwrap_or(trimmed);
-    let no_build = no_v.split('+').next()?.trim();
+fn is_valid_semver_ident(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+fn parse_semver_no_prefix(raw: &str) -> Option<ParsedSemver> {
+    if raw.is_empty() {
+        return None;
+    }
+    let (no_build, build_raw) = match raw.split_once('+') {
+        Some((before, meta)) => (before, Some(meta)),
+        None => (raw, None),
+    };
+    if let Some(meta) = build_raw {
+        if meta.is_empty() || meta.split('.').any(|id| !is_valid_semver_ident(id)) {
+            return None;
+        }
+    }
     if no_build.is_empty() {
         return None;
     }
@@ -213,9 +395,15 @@ fn parse_semver(raw: &str) -> Option<ParsedSemver> {
         None => (no_build, None),
     };
     let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
+    let parse_num = |p: &str| -> Option<u64> {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        p.parse::<u64>().ok()
+    };
+    let major = parse_num(parts.next()?)?;
+    let minor = parse_num(parts.next()?)?;
+    let patch = parse_num(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -225,12 +413,7 @@ fn parse_semver(raw: &str) -> Option<ParsedSemver> {
                 return None;
             }
             let ids: Vec<String> = p.split('.').map(|s| s.to_string()).collect();
-            if ids.iter().any(|id| {
-                id.is_empty()
-                    || !id
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-')
-            }) {
+            if ids.iter().any(|id| !is_valid_semver_ident(id)) {
                 return None;
             }
             ids
@@ -245,13 +428,26 @@ fn parse_semver(raw: &str) -> Option<ParsedSemver> {
     })
 }
 
+fn parse_semver(raw: &str) -> Option<ParsedSemver> {
+    let trimmed = raw.trim();
+    let no_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    parse_semver_no_prefix(no_v)
+}
+
 pub fn validate_version_str(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let stripped = trimmed
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    if parse_semver(stripped).is_none() || stripped.contains("..") || stripped.contains('/') || stripped.contains('\\') {
+    if parse_semver_no_prefix(stripped).is_none()
+        || stripped.contains("..")
+        || stripped.contains('/')
+        || stripped.contains('\\')
+    {
         return Err(format!("invalid semver version: {raw:?}"));
     }
     Ok(stripped.to_string())
@@ -928,74 +1124,224 @@ pub async fn execute_self_update(
     let ota_base = ota_cache_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| std::env::temp_dir().join("neo-agent-ota"));
-    let staging_dir = ota_base.join(format!(
-        "stage-{}-{}",
-        std::process::id(),
-        now_unix_nanos()
-    ));
-    let extract_dir = staging_dir.join("extract");
-    std::fs::create_dir_all(&extract_dir)
-        .map_err(|e| format!("failed to create staging dir: {e}"))?;
+    let install_target_override_owned = install_target_override.map(Path::to_path_buf);
+    let updater_state_path_owned = updater_state_path.map(Path::to_path_buf);
 
-    let result = (|| -> Result<SelfUpdateOutcome, String> {
-        let archive_path = staging_dir.join(&asset);
-        std::fs::write(&archive_path, &archive_bytes)
-            .map_err(|e| format!("failed to write staged archive: {e}"))?;
+    // Offload synchronous archive writes, tar/PowerShell extraction, `--version` execution,
+    // binary copy/rename, and cleanup onto Tokio's blocking thread pool so 1-vCPU hosts
+    // do not starve the WebSocket event loop during self-update.
+    tokio::task::spawn_blocking(move || -> Result<SelfUpdateOutcome, String> {
+        let staging_dir = ota_base.join(format!(
+            "stage-{}-{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        let extract_dir = staging_dir.join("extract");
+        std::fs::create_dir_all(&extract_dir)
+            .map_err(|e| format!("failed to create staging dir: {e}"))?;
 
-        let staged_bin =
-            extract_binary_from_archive(&archive_path, &asset, &archive_bytes, &extract_dir)?;
-        let _ver_output = verify_staged_binary_runs(&staged_bin, &target_version)?;
+        let result = (|| -> Result<SelfUpdateOutcome, String> {
+            let archive_path = staging_dir.join(&asset);
+            std::fs::write(&archive_path, &archive_bytes)
+                .map_err(|e| format!("failed to write staged archive: {e}"))?;
 
-        let target_exe = match install_target_override {
-            Some(p) => p.to_path_buf(),
-            None => std::env::current_exe()
-                .map_err(|e| format!("failed to resolve current_exe: {e}"))?,
-        };
+            let staged_bin =
+                extract_binary_from_archive(&archive_path, &asset, &archive_bytes, &extract_dir)?;
+            let _ver_output = verify_staged_binary_runs(&staged_bin, &target_version)?;
 
-        let (installed_path, backup_path) =
-            install_staged_binary(&staged_bin, &target_exe, &ota_base)?;
+            let target_exe = match install_target_override_owned {
+                Some(p) => p,
+                None => std::env::current_exe()
+                    .map_err(|e| format!("failed to resolve current_exe: {e}"))?,
+            };
 
-        #[cfg(windows)]
-        {
-            if let Some(staged_bg) = find_extracted_binary(&extract_dir, "neo-agent-os-bg.exe") {
-                if let Err(e) =
-                    install_companion_binary_file(&staged_bg, &installed_path, "neo-agent-os-bg.exe")
-                {
-                    eprintln!(
-                        "[updater] warning: failed to update companion neo-agent-os-bg.exe: {e}"
-                    );
+            let (installed_path, backup_path) =
+                install_staged_binary(&staged_bin, &target_exe, &ota_base)?;
+
+            #[cfg(windows)]
+            {
+                if let Some(staged_bg) = find_extracted_binary(&extract_dir, "neo-agent-os-bg.exe") {
+                    if let Err(e) = install_companion_binary_file(
+                        &staged_bg,
+                        &installed_path,
+                        "neo-agent-os-bg.exe",
+                    ) {
+                        eprintln!(
+                            "[updater] warning: failed to update companion neo-agent-os-bg.exe: {e}"
+                        );
+                    }
                 }
             }
-        }
 
-        let state_file = updater_state_path
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| ota_base.join("updater-state.json"));
-        if let Ok(mut mgr) = UpdaterManager::load_or_init(&state_file) {
-            let _ = mgr.record_pending_boot(
-                &target_version,
-                backup_path.as_deref(),
-                &installed_path,
+            let state_file = updater_state_path_owned
+                .unwrap_or_else(|| ota_base.join("updater-state.json"));
+            match UpdaterManager::load_or_init(&state_file) {
+                Ok(mut mgr) => {
+                    if let Err(e) = mgr.record_pending_boot(
+                        &target_version,
+                        backup_path.as_deref(),
+                        &installed_path,
+                    ) {
+                        eprintln!("[updater] warning: failed to record pending_boot state: {e}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[updater] warning: failed to load updater state: {e}");
+                }
+            }
+
+            Ok(SelfUpdateOutcome {
+                status: "restarting".to_string(),
+                previous_version: current_version.clone(),
+                target_version: target_version.clone(),
+                installed_path: Some(installed_path.clone()),
+                sha256: Some(actual_sha),
+                mirror: Some(used_mirror),
+                restart_plan: Some(RestartPlan {
+                    binary_path: installed_path,
+                    previous_version: current_version,
+                    target_version,
+                }),
+            })
+        })();
+
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        result
+    })
+    .await
+    .map_err(|e| format!("self_update staging task panicked: {e}"))?
+}
+
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OtaHandoffDecision {
+    Handoff,
+    CommitHostVersion,
+    Skip,
+}
+
+#[cfg(any(unix, test))]
+fn evaluate_ota_handoff(
+    state: &RollbackState,
+    current_binary_version: &str,
+) -> OtaHandoffDecision {
+    if state.status == BootStatus::RolledBack {
+        return OtaHandoffDecision::Skip;
+    }
+    let active_version = match state.status {
+        BootStatus::PendingBoot => state
+            .candidate_version
+            .as_deref()
+            .unwrap_or(&state.current_version),
+        BootStatus::Idle => state.current_version.as_str(),
+        BootStatus::RolledBack => return OtaHandoffDecision::Skip,
+    };
+    match compare_semver(active_version, current_binary_version) {
+        Some(Ordering::Greater) => OtaHandoffDecision::Handoff,
+        Some(Ordering::Equal) => {
+            if state.status == BootStatus::PendingBoot {
+                OtaHandoffDecision::Handoff
+            } else {
+                OtaHandoffDecision::CommitHostVersion
+            }
+        }
+        Some(Ordering::Less) => OtaHandoffDecision::CommitHostVersion,
+        None => OtaHandoffDecision::Skip,
+    }
+}
+
+#[cfg(any(unix, test))]
+fn resolve_ota_handoff_action(
+    mgr: &mut UpdaterManager,
+    current_binary_version: &str,
+    host_exe: &Path,
+) -> bool {
+    match evaluate_ota_handoff(mgr.state(), current_binary_version) {
+        OtaHandoffDecision::Handoff => true,
+        OtaHandoffDecision::CommitHostVersion => {
+            let recorded = mgr
+                .state()
+                .candidate_version
+                .as_deref()
+                .unwrap_or(&mgr.state().current_version)
+                .to_string();
+            eprintln!(
+                "[updater] host binary v{current_binary_version} is newer than or equal to OTA binary v{recorded}; committing host version instead of downgrading"
             );
+            if let Err(e) = mgr.commit_host_binary(current_binary_version, host_exe) {
+                eprintln!("[updater] warning: failed to commit host binary version: {e}");
+            }
+            false
         }
+        OtaHandoffDecision::Skip => false,
+    }
+}
 
-        Ok(SelfUpdateOutcome {
-            status: "restarting".to_string(),
-            previous_version: current_version.clone(),
-            target_version: target_version.clone(),
-            installed_path: Some(installed_path.clone()),
-            sha256: Some(actual_sha),
-            mirror: Some(used_mirror),
-            restart_plan: Some(RestartPlan {
-                binary_path: installed_path,
-                previous_version: current_version,
-                target_version,
-            }),
-        })
-    })();
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PostRollbackRestartAction {
+    None,
+    #[cfg(any(unix, test))]
+    UnixExec(PathBuf),
+    #[cfg(any(windows, test))]
+    WindowsBgRestartExit,
+}
 
-    let _ = std::fs::remove_dir_all(&staging_dir);
-    result
+fn decide_post_rollback_action(
+    restored_active_path: Option<&Path>,
+    rollback_execed_env: Option<&str>,
+    bg_supervised_env: Option<&str>,
+    is_unix: bool,
+    is_windows: bool,
+) -> PostRollbackRestartAction {
+    let Some(active_path) = restored_active_path else {
+        return PostRollbackRestartAction::None;
+    };
+    #[cfg(any(unix, test))]
+    if is_unix {
+        if rollback_execed_env != Some("1") && active_path.is_file() {
+            return PostRollbackRestartAction::UnixExec(active_path.to_path_buf());
+        }
+        return PostRollbackRestartAction::None;
+    }
+    #[cfg(any(windows, test))]
+    if is_windows {
+        if bg_supervised_env == Some("1") {
+            return PostRollbackRestartAction::WindowsBgRestartExit;
+        }
+        return PostRollbackRestartAction::None;
+    }
+    let _ = (active_path, rollback_execed_env, bg_supervised_env, is_unix, is_windows);
+    PostRollbackRestartAction::None
+}
+
+/// Checks if `mgr` has a timed-out `PendingBoot` and executes rollback if so.
+/// Returns `Some(restored_active_path)` if rollback succeeded and restored a previous
+/// binary onto `active_binary_path`.
+fn rollback_timed_out_pending_boot(mgr: &mut UpdaterManager, now_unix: u64) -> Option<PathBuf> {
+    if mgr.state().status != BootStatus::PendingBoot {
+        return None;
+    }
+    let since = mgr.state().pending_since_unix?;
+    let elapsed = now_unix.saturating_sub(since);
+    if elapsed <= HEALTHY_COMMIT_WINDOW_SECS {
+        return None;
+    }
+    eprintln!(
+        "[updater] previous pending_boot timed out ({elapsed}s > {HEALTHY_COMMIT_WINDOW_SECS}s); rolling back"
+    );
+    let restored_target = mgr
+        .state()
+        .previous_binary_path
+        .as_deref()
+        .filter(|p| Path::new(p).is_file())
+        .and_then(|_| mgr.state().active_binary_path.as_deref().map(PathBuf::from));
+    match mgr.rollback() {
+        Ok(()) => restored_target,
+        Err(e) => {
+            eprintln!("[updater] error: boot rollback failed: {e}");
+            None
+        }
+    }
 }
 
 /// Runs early on daemon startup to clean up post-update artifacts, roll back a timed-out
@@ -1012,6 +1358,7 @@ pub fn maybe_handoff_or_rollback_on_boot(
         if let Ok(exe) = std::env::current_exe() {
             let old = PathBuf::from(format!("{}.old", exe.to_string_lossy()));
             let _ = std::fs::remove_file(&old);
+            cleanup_windows_stale_failed_binaries(&exe);
             let bg_old = PathBuf::from(format!(
                 "{}.old",
                 crate::enroll::windows_bg_launcher_path(&exe).to_string_lossy()
@@ -1027,20 +1374,77 @@ pub fn maybe_handoff_or_rollback_on_boot(
         return;
     };
 
+    let current_binary_version = env!("CARGO_PKG_VERSION");
+
     if mgr.state().status == BootStatus::PendingBoot {
-        if let Some(since) = mgr.state().pending_since_unix {
-            let elapsed = now_unix_secs().saturating_sub(since);
-            if elapsed > HEALTHY_COMMIT_WINDOW_SECS {
+        let host_is_newer = mgr
+            .state()
+            .candidate_version
+            .as_deref()
+            .is_some_and(|cand| compare_semver(cand, current_binary_version) == Some(Ordering::Less));
+        if host_is_newer {
+            #[cfg(unix)]
+            if let Ok(cur_exe) = std::env::current_exe() {
+                let _ = resolve_ota_handoff_action(&mut mgr, current_binary_version, &cur_exe);
+            }
+            #[cfg(not(unix))]
+            {
                 eprintln!(
-                    "[updater] previous pending_boot timed out ({elapsed}s > {HEALTHY_COMMIT_WINDOW_SECS}s); rolling back"
+                    "[updater] host binary v{current_binary_version} is newer than staged candidate; clearing stale pending_boot"
                 );
-                let _ = mgr.rollback();
+                mgr.state.status = BootStatus::Idle;
+                mgr.state.current_version = current_binary_version.to_string();
+                mgr.state.candidate_version = None;
+                mgr.state.pending_since_unix = None;
+                if let Err(e) = mgr.save() {
+                    eprintln!("[updater] warning: failed to save cleared pending_boot state: {e}");
+                }
+            }
+        } else if let Some(restored_active) =
+            rollback_timed_out_pending_boot(&mut mgr, now_unix_secs())
+        {
+            let rollback_execed = std::env::var("NEO_ROLLBACK_EXECED").ok();
+            let bg_supervised = std::env::var("NEO_BG_SUPERVISED").ok();
+            match decide_post_rollback_action(
+                Some(&restored_active),
+                rollback_execed.as_deref(),
+                bg_supervised.as_deref(),
+                cfg!(unix),
+                cfg!(windows),
+            ) {
+                #[cfg(unix)]
+                PostRollbackRestartAction::UnixExec(active_path) => {
+                    use std::os::unix::process::CommandExt;
+                    eprintln!(
+                        "[updater] re-execing into restored rollback binary {}",
+                        active_path.display()
+                    );
+                    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+                    let err = std::process::Command::new(&active_path)
+                        .args(&args)
+                        .env("NEO_ROLLBACK_EXECED", "1")
+                        .exec();
+                    eprintln!(
+                        "[updater] error: failed to exec restored rollback binary {}: {err}",
+                        active_path.display()
+                    );
+                }
+                #[cfg(windows)]
+                PostRollbackRestartAction::WindowsBgRestartExit => {
+                    eprintln!(
+                        "[updater] exiting with code {RESTART_FOR_UPDATE_EXIT_CODE} for neo-agent-os-bg respawn into rolled-back binary"
+                    );
+                    std::process::exit(RESTART_FOR_UPDATE_EXIT_CODE);
+                }
+                _ => {}
             }
         }
     }
 
     #[cfg(unix)]
-    if let (Some(ota_dir), Some(active_str)) = (ota_cache_dir, mgr.state().active_binary_path.as_deref()) {
+    if let (Some(ota_dir), Some(active_str)) =
+        (ota_cache_dir, mgr.state().active_binary_path.as_deref())
+    {
         if mgr.state().status == BootStatus::RolledBack {
             return;
         }
@@ -1059,6 +1463,9 @@ pub fn maybe_handoff_or_rollback_on_boot(
             return;
         };
         if canon_active.starts_with(&canon_ota) && canon_active != canon_cur {
+            if !resolve_ota_handoff_action(&mut mgr, current_binary_version, &canon_cur) {
+                return;
+            }
             use std::os::unix::process::CommandExt;
             let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
             let err = std::process::Command::new(&canon_active)
@@ -1076,12 +1483,40 @@ pub fn maybe_handoff_or_rollback_on_boot(
     let _ = ota_cache_dir;
 }
 
+pub(crate) fn resolve_restart_args(
+    current_args: &[std::ffi::OsString],
+    ctx: Option<&RestartContext>,
+) -> Vec<std::ffi::OsString> {
+    let is_enroll = current_args
+        .first()
+        .and_then(|a| a.to_str())
+        .is_some_and(|s| s == "enroll");
+    if is_enroll {
+        if let Some(rc) = ctx {
+            let mut rebuilt: Vec<std::ffi::OsString> = Vec::new();
+            if let Some(ref env_file) = rc.env_file {
+                rebuilt.push(std::ffi::OsString::from("--env-file"));
+                rebuilt.push(env_file.as_os_str().to_os_string());
+            }
+            rebuilt.push(std::ffi::OsString::from("--policy"));
+            rebuilt.push(rc.policy_path.as_os_str().to_os_string());
+            if let Some(ref ota_dir) = rc.ota_cache_dir {
+                rebuilt.push(std::ffi::OsString::from("--ota-cache-dir"));
+                rebuilt.push(ota_dir.as_os_str().to_os_string());
+            }
+            return rebuilt;
+        }
+    }
+    current_args.to_vec()
+}
+
 /// Replaces or relaunches the daemon process using the newly installed binary.
 pub fn perform_process_restart_with_context(
     plan: &RestartPlan,
     ctx: Option<&RestartContext>,
 ) -> Result<(), String> {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let args = resolve_restart_args(&raw_args, ctx);
     eprintln!(
         "[updater] restarting neo-agent-os ({} -> {}) via {}",
         plan.previous_version,
@@ -1091,7 +1526,6 @@ pub fn perform_process_restart_with_context(
 
     #[cfg(unix)]
     {
-        let _ = ctx;
         use std::os::unix::process::CommandExt;
         let err = std::process::Command::new(&plan.binary_path)
             .args(&args)
@@ -1245,21 +1679,97 @@ mod tests {
         assert_eq!(mgr.state().status, BootStatus::PendingBoot);
         assert_eq!(std::fs::read(&active_bin).unwrap(), pkg);
 
-        // Healthy connect within 15s commits
-        let action = mgr.on_healthy_connect(Duration::from_secs(3)).unwrap();
+        // Healthy connect within 60s window commits (e.g. 30s)
+        assert_eq!(HEALTHY_COMMIT_WINDOW_SECS, 60);
+        assert!(mgr.is_pending_boot());
+        let action = mgr.on_healthy_connect(Duration::from_secs(30)).unwrap();
         assert_eq!(action, RollbackAction::Committed);
         assert_eq!(mgr.state().status, BootStatus::Idle);
+        assert!(!mgr.is_pending_boot());
         assert_eq!(mgr.state().current_version, "0.2.0");
 
-        // Stage again and simulate missed 15s healthy window -> rollback
+        // Healthy connect AFTER >60s (e.g. slow initial Wi-Fi/DNS) STILL commits instead of
+        // rolling back a healthy running daemon!
+        let pkg_slow = b"good-binary-v0.2.1";
+        let sig_slow = sk.sign(pkg_slow).to_bytes();
+        mgr.stage_verified_update(&pk_bytes, pkg_slow, &sig_slow, "0.2.1", &prev_bin, &active_bin)
+            .unwrap();
+        let action_slow = mgr
+            .on_healthy_connect(Duration::from_secs(HEALTHY_COMMIT_WINDOW_SECS + 120))
+            .unwrap();
+        assert_eq!(action_slow, RollbackAction::Committed);
+        assert_eq!(mgr.state().status, BootStatus::Idle);
+        assert_eq!(mgr.state().current_version, "0.2.1");
+        assert_eq!(std::fs::read(&active_bin).unwrap(), pkg_slow);
+
+        // Stage broken candidate and simulate timed-out pending_boot on crash/restart -> atomic rollback
         let pkg2 = b"bad-binary-v0.3.0";
         let sig2 = sk.sign(pkg2).to_bytes();
         mgr.stage_verified_update(&pk_bytes, pkg2, &sig2, "0.3.0", &prev_bin, &active_bin)
             .unwrap();
-        let action2 = mgr.on_healthy_connect(Duration::from_secs(20)).unwrap();
-        assert_eq!(action2, RollbackAction::RolledBack);
+        #[cfg(unix)]
+        let before_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&active_bin).unwrap().ino()
+        };
+        let pending_since = mgr.state().pending_since_unix.unwrap();
+        // Before timeout window elapses, boot check does NOT roll back
+        assert!(
+            rollback_timed_out_pending_boot(&mut mgr, pending_since + HEALTHY_COMMIT_WINDOW_SECS)
+                .is_none()
+        );
+        assert_eq!(mgr.state().status, BootStatus::PendingBoot);
+
+        // Once timeout window elapses, boot check restores prev atomically and returns active path
+        let restored = rollback_timed_out_pending_boot(
+            &mut mgr,
+            pending_since + HEALTHY_COMMIT_WINDOW_SECS + 5,
+        );
+        assert_eq!(restored.as_deref(), Some(active_bin.as_path()));
         assert_eq!(mgr.state().status, BootStatus::RolledBack);
-        assert_eq!(std::fs::read(&active_bin).unwrap(), pkg);
+        assert_eq!(std::fs::read(&active_bin).unwrap(), pkg_slow);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // Atomic sibling-tmp + rename replaces inode instead of truncating in place
+            let after_ino = std::fs::metadata(&active_bin).unwrap().ino();
+            assert_ne!(before_ino, after_ino);
+        }
+
+        // Verify post-rollback re-exec / exit(75) decisions and loop guards
+        assert_eq!(
+            decide_post_rollback_action(Some(&active_bin), None, None, true, false),
+            PostRollbackRestartAction::UnixExec(active_bin.clone())
+        );
+        assert_eq!(
+            decide_post_rollback_action(Some(&active_bin), Some("1"), None, true, false),
+            PostRollbackRestartAction::None
+        );
+        assert_eq!(
+            decide_post_rollback_action(Some(&active_bin), None, Some("1"), false, true),
+            PostRollbackRestartAction::WindowsBgRestartExit
+        );
+        assert_eq!(
+            decide_post_rollback_action(Some(&active_bin), None, None, false, true),
+            PostRollbackRestartAction::None
+        );
+        assert_eq!(
+            decide_post_rollback_action(None, None, Some("1"), false, true),
+            PostRollbackRestartAction::None
+        );
+
+        // Missing backup binary: rollback transitions state to RolledBack but returns None
+        // so boot logic does not re-exec into an un-restored broken candidate.
+        let missing_prev = dir.join("missing.prev");
+        mgr.record_pending_boot("0.4.0", Some(&missing_prev), &active_bin)
+            .unwrap();
+        let pending_since_missing = mgr.state().pending_since_unix.unwrap();
+        assert!(rollback_timed_out_pending_boot(
+            &mut mgr,
+            pending_since_missing + HEALTHY_COMMIT_WINDOW_SECS + 10,
+        )
+        .is_none());
+        assert_eq!(mgr.state().status, BootStatus::RolledBack);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1291,7 +1801,57 @@ mod tests {
         assert!(validate_mirror_url("http://10.0.0.5:18443/dl/v0.9.2", "http://10.0.0.5:18443").is_ok());
         assert!(validate_mirror_url("http://evil.example/dl/v0.9.2", "https://neo.1inch.cn:18443").is_err());
         assert!(validate_version_str("0.9.2").is_ok());
+        assert_eq!(validate_version_str("v0.9.2").unwrap(), "0.9.2");
+        assert_eq!(validate_version_str("V1.2.3-rc.1+build.42").unwrap(), "1.2.3-rc.1+build.42");
         assert!(validate_version_str("../etc/passwd").is_err());
+        assert!(validate_version_str("vv1.2.3").is_err());
+        assert!(validate_version_str("Vv1.2.3").is_err());
+        assert!(validate_version_str("1.2.3+bad?query").is_err());
+        assert!(validate_version_str("1.2.3+bad/path").is_err());
+        assert!(validate_version_str("1.2.3+bad space").is_err());
+        assert!(validate_version_str("1.2.3+").is_err());
+        assert!(validate_version_str("1.2.3+a..b").is_err());
+        assert!(validate_version_str("1.2.3+a+b").is_err());
+        assert!(validate_version_str("+1.2.3").is_err());
+        assert!(compare_semver("vv1.2.3", "1.2.3").is_none());
+        assert!(compare_semver("1.2.3+bad?query", "1.2.3").is_none());
+        assert_eq!(
+            compare_semver("1.2.3+build.1", "1.2.3+build.2"),
+            Some(Ordering::Equal)
+        );
+    }
+
+    #[test]
+    fn windows_rollback_failed_path_is_unique_and_cleaned_on_boot() {
+        let tmp = std::env::temp_dir().join(format!(
+            "neo_win_failed_cleanup_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let exe = tmp.join("neo-agent-os.exe");
+        let old = tmp.join("neo-agent-os.exe.old");
+        let legacy_failed = tmp.join("neo-agent-os.exe.failed");
+        let failed_1 = windows_rollback_failed_path(&exe, 1001, 555);
+        let failed_2 = windows_rollback_failed_path(&exe, 1001, 556);
+        assert_ne!(failed_1, failed_2);
+        assert!(failed_1.to_string_lossy().ends_with("neo-agent-os.exe.failed.1001.555"));
+
+        std::fs::write(&exe, b"exe").unwrap();
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&legacy_failed, b"legacy").unwrap();
+        std::fs::write(&failed_1, b"f1").unwrap();
+        std::fs::write(&failed_2, b"f2").unwrap();
+
+        cleanup_windows_stale_failed_binaries(&exe);
+
+        assert!(exe.exists());
+        assert!(old.exists());
+        assert!(!legacy_failed.exists());
+        assert!(!failed_1.exists());
+        assert!(!failed_2.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[cfg(unix)]
@@ -1512,5 +2072,114 @@ mod tests {
         assert_eq!(std::fs::read(&installed).unwrap(), b"bg-v0.11.1");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn load_or_init_recovers_cleanly_from_corrupted_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "neo_updater_corrupt_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state_path = tmp.join("updater-state.json");
+        std::fs::write(&state_path, "{ truncated json ...").unwrap();
+
+        let mgr = UpdaterManager::load_or_init(&state_path).unwrap();
+        assert_eq!(mgr.state().status, BootStatus::Idle);
+        assert_eq!(mgr.state().current_version, env!("CARGO_PKG_VERSION"));
+        assert!(mgr.state().candidate_version.is_none());
+
+        // Persisted file should now be valid JSON
+        let reloaded_raw = std::fs::read_to_string(&state_path).unwrap();
+        let parsed: RollbackState = serde_json::from_str(&reloaded_raw).unwrap();
+        assert_eq!(parsed.status, BootStatus::Idle);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn semver_handoff_prevents_downgrade_and_commits_newer_host_binary() {
+        let tmp = std::env::temp_dir().join(format!(
+            "neo_updater_handoff_semver_{}_{}",
+            std::process::id(),
+            now_unix_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state_path = tmp.join("updater-state.json");
+        let ota_active = tmp.join("active").join("neo-agent-os");
+        let host_exe = tmp.join("usr-local-bin-neo-agent-os");
+
+        // Record older OTA binary v0.11.0 as Idle active copy
+        let mut mgr = UpdaterManager::load_or_init(&state_path).unwrap();
+        mgr.record_pending_boot("0.11.0", None, &ota_active).unwrap();
+        mgr.on_healthy_connect(Duration::from_secs(2)).unwrap();
+        assert_eq!(mgr.state().current_version, "0.11.0");
+        assert_eq!(mgr.state().status, BootStatus::Idle);
+
+        // Newer host binary v0.12.0 MUST NOT downgrade to v0.11.0 OTA copy
+        assert_eq!(
+            evaluate_ota_handoff(mgr.state(), "0.12.0"),
+            OtaHandoffDecision::CommitHostVersion
+        );
+        // Older host binary v0.10.0 SHOULD hand off to newer v0.11.0 OTA copy
+        assert_eq!(
+            evaluate_ota_handoff(mgr.state(), "0.10.0"),
+            OtaHandoffDecision::Handoff
+        );
+
+        let should_exec = resolve_ota_handoff_action(&mut mgr, "0.12.0", &host_exe);
+        assert!(!should_exec);
+        assert_eq!(mgr.state().status, BootStatus::Idle);
+        assert_eq!(mgr.state().current_version, "0.12.0");
+        assert_eq!(
+            mgr.state().active_binary_path.as_deref(),
+            Some(host_exe.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_restart_args_reconstructs_clean_daemon_args_for_foreground_enroll() {
+        let ctx = RestartContext {
+            cluster_id: "docker-cluster".to_string(),
+            env_file: Some(PathBuf::from("/etc/neo-agent/cluster-docker.env")),
+            policy_path: PathBuf::from("/etc/neo-agent/policy-docker.toml"),
+            ota_cache_dir: Some(PathBuf::from("/var/lib/neo-agent/docker/ota")),
+        };
+
+        let enroll_argv: Vec<std::ffi::OsString> = vec![
+            "enroll".into(),
+            "--relay-url".into(),
+            "https://neo.1inch.cn:18443".into(),
+            "--ticket".into(),
+            "neo_enr_v1.burned123.secret".into(),
+            "--mode".into(),
+            "foreground".into(),
+        ];
+        let rebuilt = resolve_restart_args(&enroll_argv, Some(&ctx));
+        assert_eq!(
+            rebuilt,
+            vec![
+                std::ffi::OsString::from("--env-file"),
+                std::ffi::OsString::from("/etc/neo-agent/cluster-docker.env"),
+                std::ffi::OsString::from("--policy"),
+                std::ffi::OsString::from("/etc/neo-agent/policy-docker.toml"),
+                std::ffi::OsString::from("--ota-cache-dir"),
+                std::ffi::OsString::from("/var/lib/neo-agent/docker/ota"),
+            ]
+        );
+        assert!(!rebuilt.iter().any(|a| a.to_string_lossy().contains("enroll")));
+        assert!(!rebuilt.iter().any(|a| a.to_string_lossy().contains("burned123")));
+
+        // Normal daemon args pass through untouched
+        let daemon_argv: Vec<std::ffi::OsString> = vec![
+            "--env-file".into(),
+            "/etc/neo-agent/cluster-docker.env".into(),
+            "--policy".into(),
+            "/etc/neo-agent/policy-docker.toml".into(),
+        ];
+        assert_eq!(resolve_restart_args(&daemon_argv, Some(&ctx)), daemon_argv);
     }
 }

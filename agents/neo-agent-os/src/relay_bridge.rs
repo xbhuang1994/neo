@@ -4,14 +4,15 @@ use base64::Engine;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, RwLock};
 
 pub const UART_MAX_COBS_FRAME_LEN: usize = 4096;
 pub const UART_SYNC_0: u8 = 0xA5;
 pub const UART_SYNC_1: u8 = 0x01;
+const MQTT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Standard CRC16-CCITT-FALSE (poly=0x1021, init=0xFFFF, refin=false, refout=false, xorout=0x0000).
 pub fn crc16_ccitt(data: &[u8]) -> u16 {
@@ -224,6 +225,7 @@ impl McuRateLimiter {
 struct SubscriberEntry {
     filters: Vec<String>,
     tx: mpsc::Sender<Vec<u8>>,
+    cancel: Arc<Notify>,
 }
 
 pub struct RelayBridge {
@@ -402,19 +404,50 @@ impl RelayBridge {
                 cbor_bytes,
             };
             if let Ok(encoded) = uframe.encode_cobs() {
-                let _ = uart_tx.send(encoded).await;
-            }
-        }
-
-        let subs = self.subscribers.read().await;
-        let mut delivered = 0usize;
-        for entry in subs.values() {
-            if entry.filters.iter().any(|f| mqtt_topic_matches(f, &topic)) {
-                if entry.tx.send(packet.clone()).await.is_ok() {
-                    delivered += 1;
+                if let Err(e) = uart_tx.try_send(encoded) {
+                    eprintln!("[relay_bridge] dropping UART downlink frame (queue full/closed): {e}");
                 }
             }
         }
+
+        // Snapshot matching subscriber senders under the read lock, then drop the lock BEFORE
+        // sending so a stalled/slow subscriber can never hold `subscribers.read()` across an await
+        // or block new clients from registering/disconnecting.
+        let targets: Vec<(u64, mpsc::Sender<Vec<u8>>, Arc<Notify>)> = {
+            let subs = self.subscribers.read().await;
+            subs.iter()
+                .filter(|(_, entry)| entry.filters.iter().any(|f| mqtt_topic_matches(f, &topic)))
+                .map(|(cid, entry)| (*cid, entry.tx.clone(), Arc::clone(&entry.cancel)))
+                .collect()
+        };
+
+        let mut delivered = 0usize;
+        let mut to_evict: Vec<(u64, Arc<Notify>)> = Vec::new();
+        for (cid, tx, cancel) in targets {
+            match tx.try_send(packet.clone()) {
+                Ok(()) => {
+                    delivered += 1;
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    eprintln!(
+                        "[relay_bridge] evicting slow MQTT subscriber {cid} (outbound queue full)"
+                    );
+                    to_evict.push((cid, cancel));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    to_evict.push((cid, cancel));
+                }
+            }
+        }
+
+        if !to_evict.is_empty() {
+            let mut subs = self.subscribers.write().await;
+            for (cid, cancel) in to_evict {
+                subs.remove(&cid);
+                cancel.notify_one();
+            }
+        }
+
         Ok(delivered)
     }
 
@@ -474,16 +507,35 @@ async fn handle_mqtt_client(
 ) -> Result<(), String> {
     let (mut rd, mut wr) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+    let cancel = Arc::new(Notify::new());
+    let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
 
     let writer_handle = tokio::spawn(async move {
         while let Some(pkt) = rx.recv().await {
-            if wr.write_all(&pkt).await.is_err() {
-                break;
+            match tokio::time::timeout(MQTT_WRITE_TIMEOUT, wr.write_all(&pkt)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    eprintln!("[relay_bridge] MQTT client {conn_id} TCP write error: {e}");
+                    break;
+                }
+                Err(_) => {
+                    eprintln!(
+                        "[relay_bridge] MQTT client {conn_id} TCP write timed out after {}s; closing",
+                        MQTT_WRITE_TIMEOUT.as_secs()
+                    );
+                    break;
+                }
             }
         }
+        let _ = wr.shutdown().await;
+        let _ = writer_done_tx.send(());
     });
 
-    let res = mqtt_read_loop(&bridge, conn_id, &mut rd, &tx).await;
+    let res = tokio::select! {
+        r = mqtt_read_loop(&bridge, conn_id, &mut rd, &tx, &cancel) => r,
+        _ = cancel.notified() => Err("MQTT subscriber evicted due to slow consumption".to_string()),
+        _ = &mut writer_done_rx => Err("MQTT writer closed or timed out".to_string()),
+    };
     bridge.subscribers.write().await.remove(&conn_id);
     drop(tx);
     let _ = writer_handle.await;
@@ -495,6 +547,7 @@ async fn mqtt_read_loop(
     conn_id: u64,
     rd: &mut tokio::net::tcp::OwnedReadHalf,
     tx: &mpsc::Sender<Vec<u8>>,
+    cancel: &Arc<Notify>,
 ) -> Result<(), String> {
     loop {
         let (pkt_type, flags, body) = match read_mqtt_packet(rd).await? {
@@ -505,7 +558,9 @@ async fn mqtt_read_loop(
             1 => {
                 // CONNECT -> CONNACK (accepted)
                 let connack = vec![0x20, 0x02, 0x00, 0x00];
-                let _ = tx.send(connack).await;
+                if tx.try_send(connack).is_err() {
+                    return Err("MQTT outbound queue full/closed on CONNACK".to_string());
+                }
             }
             3 => {
                 // PUBLISH
@@ -527,8 +582,8 @@ async fn mqtt_read_loop(
                     let pid_hi = body[off];
                     let pid_lo = body[off + 1];
                     off += 2;
-                    if qos == 1 {
-                        let _ = tx.send(vec![0x40, 0x02, pid_hi, pid_lo]).await;
+                    if qos == 1 && tx.try_send(vec![0x40, 0x02, pid_hi, pid_lo]).is_err() {
+                        return Err("MQTT outbound queue full/closed on PUBACK".to_string());
                     }
                 }
                 let payload = &body[off..];
@@ -574,6 +629,7 @@ async fn mqtt_read_loop(
                     let entry = subs.entry(conn_id).or_insert_with(|| SubscriberEntry {
                         filters: Vec::new(),
                         tx: tx.clone(),
+                        cancel: Arc::clone(cancel),
                     });
                     for f in filters {
                         if !entry.filters.contains(&f) {
@@ -588,7 +644,9 @@ async fn mqtt_read_loop(
                 suback.push(pid_hi);
                 suback.push(pid_lo);
                 suback.extend_from_slice(&granted);
-                let _ = tx.send(suback).await;
+                if tx.try_send(suback).is_err() {
+                    return Err("MQTT outbound queue full/closed on SUBACK".to_string());
+                }
             }
             10 => {
                 // UNSUBSCRIBE
@@ -613,11 +671,15 @@ async fn mqtt_read_loop(
                 if let Some(entry) = bridge.subscribers.write().await.get_mut(&conn_id) {
                     entry.filters.retain(|f| !remove_list.contains(f));
                 }
-                let _ = tx.send(vec![0xB0, 0x02, pid_hi, pid_lo]).await;
+                if tx.try_send(vec![0xB0, 0x02, pid_hi, pid_lo]).is_err() {
+                    return Err("MQTT outbound queue full/closed on UNSUBACK".to_string());
+                }
             }
             12 => {
                 // PINGREQ -> PINGRESP
-                let _ = tx.send(vec![0xD0, 0x00]).await;
+                if tx.try_send(vec![0xD0, 0x00]).is_err() {
+                    return Err("MQTT outbound queue full/closed on PINGRESP".to_string());
+                }
             }
             14 => {
                 // DISCONNECT
@@ -845,5 +907,83 @@ mod tests {
         assert!(!limiter.allow("mcu-1").await);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn slow_mqtt_subscriber_does_not_deadlock_publish_downlink() {
+        let (uplink_tx, _uplink_rx) = mpsc::channel(16);
+        let bridge = RelayBridge::new(
+            "cluster-slow".to_string(),
+            "os-relay-slow".to_string(),
+            None,
+            uplink_tx,
+        );
+
+        // Register a stalled/full subscriber (capacity 1, already filled, never drained)
+        let (slow_tx, _slow_rx_never_read) = mpsc::channel::<Vec<u8>>(1);
+        slow_tx.try_send(vec![0xAA]).unwrap();
+        let slow_cancel = Arc::new(Notify::new());
+        let slow_cancelled = Arc::clone(&slow_cancel);
+
+        // Register a healthy subscriber on the same topic
+        let (fast_tx, mut fast_rx) = mpsc::channel::<Vec<u8>>(8);
+        let fast_cancel = Arc::new(Notify::new());
+
+        {
+            let mut subs = bridge.subscribers.write().await;
+            subs.insert(
+                100,
+                SubscriberEntry {
+                    filters: vec!["neo/cluster-slow/mcu/mcu-1/down".to_string()],
+                    tx: slow_tx,
+                    cancel: slow_cancel,
+                },
+            );
+            subs.insert(
+                200,
+                SubscriberEntry {
+                    filters: vec!["neo/cluster-slow/mcu/mcu-1/down".to_string()],
+                    tx: fast_tx,
+                    cancel: fast_cancel,
+                },
+            );
+        }
+
+        let cancel_wait = tokio::spawn(async move {
+            slow_cancelled.notified().await;
+        });
+
+        let env = RelayEnvelope {
+            cluster_id: "cluster-slow".to_string(),
+            relay_node_id: "os-relay-slow".to_string(),
+            target_mcu_id: "mcu-1".to_string(),
+            direction: "downlink".to_string(),
+            seq_id: 1,
+            e2e_mac: hex::encode([0x33u8; 32]),
+            cbor_payload_b64: STANDARD.encode([0xA0]),
+        };
+
+        // Must complete promptly without blocking on the full slow subscriber!
+        let delivered = tokio::time::timeout(Duration::from_secs(1), bridge.publish_downlink(&env))
+            .await
+            .expect("publish_downlink deadlocked on slow subscriber")
+            .unwrap();
+        assert_eq!(delivered, 1);
+
+        // Healthy subscriber received the packet immediately.
+        let pkt = tokio::time::timeout(Duration::from_secs(1), fast_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pkt[0], 0x30);
+
+        // Slow subscriber was evicted from the map AND notified to close.
+        tokio::time::timeout(Duration::from_secs(1), cancel_wait)
+            .await
+            .expect("slow subscriber cancel was not notified")
+            .unwrap();
+        let subs = bridge.subscribers.read().await;
+        assert!(!subs.contains_key(&100));
+        assert!(subs.contains_key(&200));
     }
 }

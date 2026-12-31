@@ -126,6 +126,7 @@ function readSettingsFromSqlite(dbPath: string): { ok: true; value: SqliteSettin
   let db: Database | undefined;
   try {
     db = new Database(dbPath, { readonly: true });
+    db.exec("PRAGMA busy_timeout = 500;");
     const revRow = db
       .query<{ value: string }, []>("SELECT value FROM kv WHERE key = 'settings-revision'")
       .get();

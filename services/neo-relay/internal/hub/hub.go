@@ -4,9 +4,14 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"neo-relay/internal/ws"
 )
@@ -23,29 +28,43 @@ const (
 	FlagErrRate    byte = 0x83
 	FrameHeaderLen      = 10
 
-	DefaultNodeRateBPS           int64         = 5 << 20   // 5 MiB/s
-	DefaultNodeBurstBytes        int64         = 2 << 20   // 2 MiB
-	DefaultClusterRateBPS        int64         = 20 << 20  // 20 MiB/s
-	DefaultClusterBurstBytes     int64         = 4 << 20   // 4 MiB
-	DefaultMaxPeersPerCluster    int           = 128
-	DefaultPenaltyWindow         time.Duration = 60 * time.Second
-	DefaultPenaltyThresholdBytes int64         = 200 << 20 // 200 MiB in 1 minute
-	DefaultPenaltyRateBPS        int64         = 128 << 10 // 128 KiB/s
-	DefaultPenaltyBurstBytes     int64         = 256 << 10 // 256 KiB
-	DefaultPenaltyDuration       time.Duration = 1 * time.Hour
+	DefaultNodeRateBPS              int64         = 5 << 20  // 5 MiB/s
+	DefaultNodeBurstBytes           int64         = 8 << 20  // 8 MiB (matches 8 MiB MaxFrameBytes)
+	DefaultClusterRateBPS           int64         = 20 << 20 // 20 MiB/s
+	DefaultClusterBurstBytes        int64         = 16 << 20 // 16 MiB
+	DefaultMaxPeersPerCluster       int           = 128
+	DefaultPenaltyWindow            time.Duration = 60 * time.Second
+	DefaultPenaltyThresholdBytes    int64         = 200 << 20 // 200 MiB in 1 minute
+	DefaultPenaltyRateBPS           int64         = 128 << 10 // 128 KiB/s
+	DefaultPenaltyBurstBytes        int64         = 1 << 20   // 1 MiB (allows valid 512 KiB chunks under penalty)
+	DefaultPenaltyDuration          time.Duration = 1 * time.Hour
+	DefaultPenaltyExemptBytes       int           = 4096     // small control/heartbeat FlagData frames use dedicated controlLimiter under penalty
+	DefaultPenaltyControlRateBPS    int64         = 32 << 10 // 32 KiB/s cap for small control frames under penalty
+	DefaultPenaltyControlBurstBytes int64         = 16 << 10 // 16 KiB burst for small control frames under penalty
+
+	DefaultSendQueueSize     int           = 256
+	DefaultMaxSendQueueBytes int64         = 16 << 20 // 16 MiB cap on queued outbound bytes per peer
+	DefaultPingInterval      time.Duration = 25 * time.Second
+	DefaultReadIdleTimeout   time.Duration = 90 * time.Second
 )
 
 type Limits struct {
-	NodeRateBPS           int64
-	NodeBurstBytes        int64
-	ClusterRateBPS        int64
-	ClusterBurstBytes     int64
-	MaxPeersPerCluster    int
-	PenaltyWindow         time.Duration
-	PenaltyThresholdBytes int64
-	PenaltyRateBPS        int64
-	PenaltyBurstBytes     int64
-	PenaltyDuration       time.Duration
+	NodeRateBPS              int64
+	NodeBurstBytes           int64
+	ClusterRateBPS           int64
+	ClusterBurstBytes        int64
+	MaxPeersPerCluster       int
+	PenaltyWindow            time.Duration
+	PenaltyThresholdBytes    int64
+	PenaltyRateBPS           int64
+	PenaltyBurstBytes        int64
+	PenaltyDuration          time.Duration
+	PenaltyControlRateBPS    int64
+	PenaltyControlBurstBytes int64
+	SendQueueSize            int
+	MaxSendQueueBytes        int64
+	PingInterval             time.Duration
+	ReadIdleTimeout          time.Duration
 }
 
 func (l Limits) withDefaults() Limits {
@@ -79,6 +98,24 @@ func (l Limits) withDefaults() Limits {
 	if l.PenaltyDuration <= 0 {
 		l.PenaltyDuration = DefaultPenaltyDuration
 	}
+	if l.PenaltyControlRateBPS <= 0 {
+		l.PenaltyControlRateBPS = DefaultPenaltyControlRateBPS
+	}
+	if l.PenaltyControlBurstBytes <= 0 {
+		l.PenaltyControlBurstBytes = DefaultPenaltyControlBurstBytes
+	}
+	if l.SendQueueSize <= 0 {
+		l.SendQueueSize = DefaultSendQueueSize
+	}
+	if l.MaxSendQueueBytes <= 0 {
+		l.MaxSendQueueBytes = DefaultMaxSendQueueBytes
+	}
+	if l.PingInterval == 0 {
+		l.PingInterval = DefaultPingInterval
+	}
+	if l.ReadIdleTimeout <= 0 {
+		l.ReadIdleTimeout = DefaultReadIdleTimeout
+	}
 	return l
 }
 
@@ -104,6 +141,7 @@ type SignalMsg struct {
 	Type         string   `json:"type"`
 	From         string   `json:"from,omitempty"`
 	To           string   `json:"to,omitempty"`
+	NodeID       string   `json:"node_id,omitempty"`
 	SessionID    string   `json:"session_id,omitempty"`
 	Addr         string   `json:"addr,omitempty"`
 	LANAddrs     []string `json:"lan_addrs,omitempty"`
@@ -147,6 +185,21 @@ func newRateLimiter(rateBPS, burst int64, now time.Time) *rateLimiter {
 	}
 }
 
+func (rl *rateLimiter) canAllowAt(now time.Time, n int) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	tokens := rl.tokens
+	if now.After(rl.lastTick) {
+		elapsed := now.Sub(rl.lastTick).Seconds()
+		tokens += elapsed * rl.rateBPS
+		if tokens > rl.burst {
+			tokens = rl.burst
+		}
+	}
+	cost := float64(n)
+	return cost <= rl.burst && tokens >= cost
+}
+
 func (rl *rateLimiter) allowAt(now time.Time, n int) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
@@ -182,19 +235,29 @@ func (rl *rateLimiter) resetTokens(now time.Time, tokens float64) {
 	rl.lastTick = now
 }
 
+func (rl *rateLimiter) resetToBurst(now time.Time) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	rl.tokens = rl.burst
+	rl.lastTick = now
+}
+
 type windowSlot struct {
 	sec   int64
 	bytes int64
 }
 
 // nodeTrafficGuard enforces 5 MiB/s base rate + rolling 1-min >200 MiB penalty
-// throttle to 128 KiB/s for 1 hour. Lives on clusterBucket.traffic independently
+// throttle to 128 KiB/s for 1 hour (with small <= 4 KiB control frames bounded by a
+// dedicated 32 KiB/s controlLimiter). Lives on clusterBucket.traffic independently
 // of peerEntry so disconnect/reconnect cannot reset an active penalty.
 type nodeTrafficGuard struct {
 	mu             sync.Mutex
 	limits         Limits
 	baseLimiter    *rateLimiter
 	penaltyLimiter *rateLimiter
+	controlLimiter *rateLimiter
+	exemptMaxBytes int
 	slots          []windowSlot
 	penaltyUntil   time.Time
 }
@@ -204,31 +267,80 @@ func newNodeTrafficGuard(l Limits, now time.Time) *nodeTrafficGuard {
 	if winSecs <= 0 {
 		winSecs = 60
 	}
+	exemptMax := DefaultPenaltyExemptBytes
+	if l.PenaltyBurstBytes > 0 && int64(exemptMax) > l.PenaltyBurstBytes {
+		exemptMax = int(l.PenaltyBurstBytes)
+	}
+	controlRate := l.PenaltyControlRateBPS
+	if controlRate <= 0 {
+		controlRate = DefaultPenaltyControlRateBPS
+	}
+	if l.NodeRateBPS > 0 && controlRate > l.NodeRateBPS {
+		controlRate = l.NodeRateBPS
+	}
+	controlBurst := l.PenaltyControlBurstBytes
+	if controlBurst <= 0 {
+		controlBurst = DefaultPenaltyControlBurstBytes
+	}
+	if l.NodeBurstBytes > 0 && controlBurst > l.NodeBurstBytes {
+		controlBurst = l.NodeBurstBytes
+	}
 	return &nodeTrafficGuard{
 		limits:         l,
 		baseLimiter:    newRateLimiter(l.NodeRateBPS, l.NodeBurstBytes, now),
 		penaltyLimiter: newRateLimiter(l.PenaltyRateBPS, l.PenaltyBurstBytes, now),
+		controlLimiter: newRateLimiter(controlRate, controlBurst, now),
+		exemptMaxBytes: exemptMax,
 		slots:          make([]windowSlot, winSecs),
 	}
 }
 
-func (g *nodeTrafficGuard) allowAndRecord(now time.Time, n int) (allowed bool, throttled bool, triggeredNow bool) {
+func (g *nodeTrafficGuard) allowAndRecord(now time.Time, n int, clusterLimiter *rateLimiter) (allowed bool, throttled bool, triggeredNow bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	if now.Before(g.penaltyUntil) {
-		ok := g.penaltyLimiter.allowAt(now, n)
-		return ok, true, false
+	inPenalty := now.Before(g.penaltyUntil)
+	smallControl := n <= g.exemptMaxBytes
+
+	// 1. Pre-check node limiter without mutating rolling window or burning cluster tokens.
+	if inPenalty {
+		if smallControl {
+			if !g.controlLimiter.canAllowAt(now, n) {
+				return false, true, false
+			}
+		} else {
+			if !g.penaltyLimiter.canAllowAt(now, n) {
+				return false, true, false
+			}
+		}
+	} else {
+		if !g.baseLimiter.canAllowAt(now, n) {
+			return false, false, false
+		}
 	}
 
-	if !g.baseLimiter.allowAt(now, n) {
-		return false, false, false
+	// 2. Check and charge clusterLimiter BEFORE mutating node rolling bytes
+	// so cluster-throttled drops never double-penalize the node.
+	if clusterLimiter != nil && !clusterLimiter.allowAt(now, n) {
+		return false, inPenalty, false
 	}
+
+	// 3. Charge node limiter.
+	if inPenalty {
+		if smallControl {
+			g.controlLimiter.allowAt(now, n)
+			return true, true, false
+		}
+		g.penaltyLimiter.allowAt(now, n)
+		return true, true, false
+	}
+	g.baseLimiter.allowAt(now, n)
 
 	rolling := g.recordAndSumLocked(now, int64(n))
 	if rolling > g.limits.PenaltyThresholdBytes {
 		g.penaltyUntil = now.Add(g.limits.PenaltyDuration)
 		g.penaltyLimiter.resetTokens(now, 0)
+		g.controlLimiter.resetToBurst(now)
 		return true, true, true
 	}
 	return true, false, false
@@ -281,11 +393,264 @@ func (g *nodeTrafficGuard) isIdleExpired(now time.Time) bool {
 	return true
 }
 
+type outboundMsg struct {
+	op   byte
+	data []byte
+}
+
+// peerConn wraps an active signal or relay *ws.Conn with a bounded outbound queue
+// (bounded by both message count and queued bytes) and a dedicated writer goroutine
+// so no slow/stalled peer can ever block another peer or cause unbounded memory growth.
+type peerConn struct {
+	ws            *ws.Conn
+	sendCh        chan outboundMsg
+	done          chan struct{}
+	closed        atomic.Bool
+	closeOnce     sync.Once
+	evicted       atomic.Bool
+	queuedBytes   atomic.Int64
+	maxQueueBytes int64
+	clusterID     string
+	nodeID        string
+	endpoint      string
+	observedIP    string
+	connectedAt   time.Time
+
+	reasonMu sync.Mutex
+	reason   string
+}
+
+func newPeerConn(conn *ws.Conn, queueSize int, maxQueueBytes int64, clusterID, nodeID, endpoint, observedIP string) *peerConn {
+	if queueSize <= 0 {
+		queueSize = DefaultSendQueueSize
+	}
+	if maxQueueBytes <= 0 {
+		maxQueueBytes = DefaultMaxSendQueueBytes
+	}
+	return &peerConn{
+		ws:            conn,
+		sendCh:        make(chan outboundMsg, queueSize),
+		done:          make(chan struct{}),
+		maxQueueBytes: maxQueueBytes,
+		clusterID:     clusterID,
+		nodeID:        nodeID,
+		endpoint:      endpoint,
+		observedIP:    observedIP,
+		connectedAt:   time.Now(),
+	}
+}
+
+func sanitizeLogReason(s string, maxBytes int) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	if maxBytes > 0 && len(s) > maxBytes {
+		n := maxBytes
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n]
+	}
+	return s
+}
+
+func (pc *peerConn) setReasonIfEmpty(r string) {
+	r = sanitizeLogReason(r, 256)
+	if r == "" {
+		return
+	}
+	pc.reasonMu.Lock()
+	if pc.reason == "" {
+		pc.reason = r
+	}
+	pc.reasonMu.Unlock()
+}
+
+func (pc *peerConn) disconnectReason() string {
+	pc.reasonMu.Lock()
+	r := pc.reason
+	pc.reasonMu.Unlock()
+	if r == "" {
+		return "closed"
+	}
+	return r
+}
+
+func (pc *peerConn) isClosed() bool {
+	return pc.closed.Load()
+}
+
+func (pc *peerConn) reserveQueueBytes(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	for {
+		cur := pc.queuedBytes.Load()
+		if cur+n > pc.maxQueueBytes {
+			return false
+		}
+		if pc.queuedBytes.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+// trySend non-blockingly enqueues an outbound frame onto pc's writer goroutine.
+// Returns (true, false) if enqueued, (false, true) if sendCh or queued byte cap is exceeded,
+// or (false, false) if closed.
+func (pc *peerConn) trySend(op byte, data []byte) (sent bool, queueFull bool) {
+	if pc.isClosed() {
+		return false, false
+	}
+	size := int64(len(data))
+	if pc.maxQueueBytes > 0 {
+		if !pc.reserveQueueBytes(size) {
+			return false, true
+		}
+	}
+	select {
+	case <-pc.done:
+		if pc.maxQueueBytes > 0 && size > 0 {
+			pc.queuedBytes.Add(-size)
+		}
+		return false, false
+	case pc.sendCh <- outboundMsg{op: op, data: data}:
+		return true, false
+	default:
+		if pc.maxQueueBytes > 0 && size > 0 {
+			pc.queuedBytes.Add(-size)
+		}
+		return false, true
+	}
+}
+
+func (pc *peerConn) closeWithCode(code uint16, reason string) {
+	pc.closeOnce.Do(func() {
+		pc.closed.Store(true)
+		if code != 0 {
+			pc.setReasonIfEmpty(fmt.Sprintf("close_%d:%s", code, reason))
+		} else if reason != "" {
+			pc.setReasonIfEmpty(reason)
+		}
+		close(pc.done)
+		_ = pc.ws.CloseWithCode(code, reason)
+	})
+}
+
+func (pc *peerConn) closeNow(reason string) {
+	pc.closeOnce.Do(func() {
+		pc.closed.Store(true)
+		pc.setReasonIfEmpty(reason)
+		close(pc.done)
+		_ = pc.ws.CloseNow()
+	})
+}
+
+func (pc *peerConn) close() {
+	pc.closeWithCode(0, "")
+}
+
+func (pc *peerConn) recordReadError(err error) {
+	if pc.isClosed() {
+		return
+	}
+	var ce *ws.CloseError
+	if errors.As(err, &ce) {
+		reason := sanitizeLogReason(ce.Reason, 123)
+		if reason != "" {
+			pc.setReasonIfEmpty(fmt.Sprintf("peer_close_%d:%s", ce.Code, reason))
+		} else {
+			pc.setReasonIfEmpty(fmt.Sprintf("peer_close_%d", ce.Code))
+		}
+		return
+	}
+	if errors.Is(err, ws.ErrClosed) {
+		pc.setReasonIfEmpty("peer_closed")
+		return
+	}
+	if errors.Is(err, io.EOF) {
+		pc.setReasonIfEmpty("eof")
+		return
+	}
+	log.Printf("neo-relay ws read error cluster=%s node=%s endpoint=%s remote_ip=%s duration=%s err=%v",
+		pc.clusterID, pc.nodeID, pc.endpoint, pc.observedIP, time.Since(pc.connectedAt).Round(time.Millisecond), err)
+	pc.setReasonIfEmpty("read_error:" + err.Error())
+}
+
+func (pc *peerConn) writeLoop(pingInterval time.Duration) {
+	var pingCh <-chan time.Time
+	var ticker *time.Ticker
+	if pingInterval > 0 {
+		ticker = time.NewTicker(pingInterval)
+		defer ticker.Stop()
+		pingCh = ticker.C
+	}
+	for {
+		if pc.isClosed() {
+			return
+		}
+		select {
+		case <-pc.done:
+			return
+		case msg := <-pc.sendCh:
+			if pc.maxQueueBytes > 0 && len(msg.data) > 0 {
+				pc.queuedBytes.Add(-int64(len(msg.data)))
+			}
+			if pc.isClosed() {
+				return
+			}
+			var err error
+			if msg.op == ws.OpText {
+				err = pc.ws.WriteText(msg.data)
+			} else {
+				err = pc.ws.WriteBinary(msg.data)
+			}
+			if err != nil {
+				pc.onWriteError(err)
+				return
+			}
+		case <-pingCh:
+			if pc.isClosed() {
+				return
+			}
+			if err := pc.ws.WriteControl(ws.OpPing, nil); err != nil {
+				pc.onWriteError(err)
+				return
+			}
+		}
+	}
+}
+
+func (pc *peerConn) onWriteError(err error) {
+	if pc.isClosed() {
+		return
+	}
+	log.Printf("neo-relay ws write error cluster=%s node=%s endpoint=%s remote_ip=%s duration=%s err=%v",
+		pc.clusterID, pc.nodeID, pc.endpoint, pc.observedIP, time.Since(pc.connectedAt).Round(time.Millisecond), err)
+	pc.closeNow("write_error:" + err.Error())
+}
+
 type peerEntry struct {
 	info       PeerInfo
-	signalConn *ws.Conn
-	relayConn  *ws.Conn
+	lastSeenMs atomic.Int64
+	signalConn *peerConn
+	relayConn  *peerConn
 	guard      *nodeTrafficGuard
+}
+
+func (p *peerEntry) touchLastSeen(nowMs int64) {
+	for {
+		prev := p.lastSeenMs.Load()
+		if nowMs <= prev {
+			return
+		}
+		if p.lastSeenMs.CompareAndSwap(prev, nowMs) {
+			return
+		}
+	}
 }
 
 type clusterBucket struct {
@@ -421,6 +786,9 @@ func (h *Hub) ListPeers(clusterID string) []PeerInfo {
 
 func enrichPeerInfo(p *peerEntry, now time.Time) PeerInfo {
 	info := p.info
+	if ls := p.lastSeenMs.Load(); ls > info.LastSeen {
+		info.LastSeen = ls
+	}
 	if p.guard != nil {
 		throttled, untilMs, effRate := p.guard.status(now)
 		info.Throttled = throttled
@@ -428,6 +796,38 @@ func enrichPeerInfo(p *peerEntry, now time.Time) PeerInfo {
 		info.EffectiveRateBPS = effRate
 	}
 	return info
+}
+
+// CloseAll cleanly closes all active signal and relay WebSocket connections with the given RFC 6455 close code and reason.
+func (h *Hub) CloseAll(code uint16, reason string) {
+	h.mu.RLock()
+	var conns []*peerConn
+	for _, cb := range h.clusters {
+		for _, p := range cb.peers {
+			if p.signalConn != nil {
+				conns = append(conns, p.signalConn)
+			}
+			if p.relayConn != nil {
+				conns = append(conns, p.relayConn)
+			}
+		}
+	}
+	h.mu.RUnlock()
+
+	if len(conns) == 0 {
+		return
+	}
+	log.Printf("neo-relay ws close_all count=%d code=%d reason=%q", len(conns), code, reason)
+	var wg sync.WaitGroup
+	wg.Add(len(conns))
+	for _, pc := range conns {
+		pc := pc
+		go func() {
+			defer wg.Done()
+			pc.closeWithCode(code, reason)
+		}()
+	}
+	wg.Wait()
 }
 
 func (h *Hub) Stats(clusterID string) StatsSnapshot {
@@ -495,66 +895,109 @@ func (h *Hub) ServeSignal(clusterID, nodeID, tier string, conn *ws.Conn) {
 func (h *Hub) ServeSignalWithIP(clusterID, nodeID, tier, observedIP string, conn *ws.Conn) {
 	now := h.now()
 	nowMs := now.UnixMilli()
-	var oldConn *ws.Conn
+	pc := newPeerConn(conn, h.limits.SendQueueSize, h.limits.MaxSendQueueBytes, clusterID, nodeID, "signal", observedIP)
+	var oldPC *peerConn
 	h.mu.Lock()
 	cb := h.getOrCreateClusterLocked(clusterID, now)
 	_, exists := cb.peers[nodeID]
 	if !exists && len(cb.peers) >= h.limits.MaxPeersPerCluster {
 		h.mu.Unlock()
-		_ = h.sendSignalJSON(conn, SignalMsg{Type: "error", Error: "cluster peer quota exceeded"})
+		_ = sendSignalJSONDirect(conn, SignalMsg{Type: "error", Error: "cluster peer quota exceeded"})
 		_ = conn.Close()
 		return
 	}
 	p := h.getOrCreatePeerLocked(cb, nodeID, tier, now)
-	oldConn = p.signalConn
-	p.signalConn = conn
+	oldPC = p.signalConn
+	p.signalConn = pc
 	p.info.SignalOnline = true
 	if observedIP != "" {
 		p.info.ObservedIP = observedIP
 	}
-	p.info.LastSeen = nowMs
+	p.touchLastSeen(nowMs)
 	h.mu.Unlock()
 
-	if oldConn != nil && oldConn != conn {
-		_ = oldConn.Close()
-	}
-
+	// Install cleanup defer immediately after registering pc so no exit path can leak state.
 	defer func() {
-		h.cleanupPeer(clusterID, nodeID, conn, true)
-		_ = conn.Close()
+		h.cleanupPeer(clusterID, nodeID, pc, true)
+		pc.close()
+		log.Printf("neo-relay ws disconnect cluster=%s node=%s endpoint=signal remote_ip=%s duration=%s reason=%s",
+			clusterID, nodeID, observedIP, time.Since(pc.connectedAt).Round(time.Millisecond), pc.disconnectReason())
 	}()
 
-	_ = h.sendSignalJSON(conn, SignalMsg{
+	go pc.writeLoop(h.limits.PingInterval)
+
+	// Evict oldConn asynchronously with Close Code 4001 so a stalled oldConn never freezes newConn.
+	if oldPC != nil && oldPC != pc {
+		log.Printf("neo-relay ws replace cluster=%s node=%s endpoint=signal remote_ip=%s old_remote_ip=%s old_duration=%s code=4001",
+			clusterID, nodeID, observedIP, oldPC.observedIP, time.Since(oldPC.connectedAt).Round(time.Millisecond))
+		go oldPC.closeWithCode(4001, "replaced by newer connection")
+	}
+
+	log.Printf("neo-relay ws connect cluster=%s node=%s endpoint=signal remote_ip=%s tier=%s",
+		clusterID, nodeID, observedIP, tier)
+
+	h.enqueueSignalJSON(pc, SignalMsg{
 		Type:         "registered",
 		To:           nodeID,
 		OK:           true,
 		ServerTimeMs: nowMs,
 	})
 
+	conn.SetReadIdleTimeout(h.limits.ReadIdleTimeout)
+
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		_, raw, err := conn.ReadMessage()
 		if err != nil {
+			if errors.Is(err, ws.ErrFrameTooBig) {
+				log.Printf("neo-relay ws frame too big cluster=%s node=%s endpoint=signal remote_ip=%s duration=%s code=1009",
+					clusterID, nodeID, observedIP, time.Since(pc.connectedAt).Round(time.Millisecond))
+				pc.closeWithCode(1009, "frame too big")
+				return
+			}
+			pc.recordReadError(err)
+			return
+		}
+		if !h.isActiveSignal(clusterID, nodeID, pc) {
+			pc.closeWithCode(4001, "replaced by newer connection")
 			return
 		}
 		var msg SignalMsg
 		if err := json.Unmarshal(raw, &msg); err != nil {
-			_ = h.sendSignalJSON(conn, SignalMsg{Type: "error", Error: "invalid json"})
+			h.enqueueSignalJSON(pc, SignalMsg{Type: "error", Error: "invalid json"})
 			continue
 		}
-		h.handleSignalMessage(clusterID, nodeID, tier, conn, msg)
+		h.handleSignalMessage(clusterID, nodeID, tier, pc, msg)
 	}
 }
 
-func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, conn *ws.Conn, msg SignalMsg) {
+func (h *Hub) isActiveSignal(clusterID, nodeID string, pc *peerConn) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	cb, ok := h.clusters[clusterID]
+	if !ok {
+		return false
+	}
+	p := cb.peers[nodeID]
+	return p != nil && p.signalConn == pc
+}
+
+func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, pc *peerConn, msg SignalMsg) {
 	now := h.now()
 	nowMs := now.UnixMilli()
 	switch msg.Type {
 	case "register", "heartbeat":
 		h.mu.Lock()
-		cb := h.getOrCreateClusterLocked(clusterID, now)
-		p := h.getOrCreatePeerLocked(cb, nodeID, tier, now)
-		p.info.LastSeen = nowMs
+		cb, ok := h.clusters[clusterID]
+		if !ok {
+			h.mu.Unlock()
+			return
+		}
+		p := cb.peers[nodeID]
+		if p == nil || p.signalConn != pc {
+			h.mu.Unlock()
+			return
+		}
+		p.touchLastSeen(nowMs)
 		if len(msg.LANAddrs) > 0 {
 			p.info.LANAddrs = msg.LANAddrs
 		}
@@ -570,7 +1013,7 @@ func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, conn *ws.Conn,
 			p.info.PathMode = msg.PathMode
 		}
 		h.mu.Unlock()
-		_ = h.sendSignalJSON(conn, SignalMsg{
+		h.enqueueSignalJSON(pc, SignalMsg{
 			Type:         "heartbeat_ack",
 			To:           nodeID,
 			OK:           true,
@@ -579,13 +1022,22 @@ func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, conn *ws.Conn,
 
 	case "p2p_initiate":
 		if msg.To == "" {
-			_ = h.sendSignalJSON(conn, SignalMsg{Type: "error", Error: "missing target peer"})
+			h.enqueueSignalJSON(pc, SignalMsg{Type: "error", Error: "missing target peer"})
 			return
 		}
 		h.mu.Lock()
-		cb := h.getOrCreateClusterLocked(clusterID, now)
+		cb, ok := h.clusters[clusterID]
+		if !ok {
+			h.mu.Unlock()
+			return
+		}
+		src := cb.peers[nodeID]
+		if src == nil || src.signalConn != pc {
+			h.mu.Unlock()
+			return
+		}
 		cb.p2pOffers.Add(1)
-		src := h.getOrCreatePeerLocked(cb, nodeID, tier, now)
+		src.touchLastSeen(nowMs)
 		if len(msg.LANAddrs) > 0 {
 			src.info.LANAddrs = msg.LANAddrs
 		}
@@ -596,7 +1048,7 @@ func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, conn *ws.Conn,
 			src.info.NATType = msg.NATType
 		}
 		dst := cb.peers[msg.To]
-		var dstConn *ws.Conn
+		var dstConn *peerConn
 		if dst != nil {
 			dstConn = dst.signalConn
 		}
@@ -612,8 +1064,8 @@ func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, conn *ws.Conn,
 		}
 		h.mu.Unlock()
 
-		if dstConn == nil {
-			_ = h.sendSignalJSON(conn, SignalMsg{
+		if dstConn == nil || !h.enqueueSignalJSON(dstConn, offer) {
+			h.enqueueSignalJSON(pc, SignalMsg{
 				Type:      "p2p_unavailable",
 				From:      msg.To,
 				SessionID: msg.SessionID,
@@ -621,7 +1073,6 @@ func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, conn *ws.Conn,
 			})
 			return
 		}
-		_ = h.sendSignalJSON(dstConn, offer)
 
 	case "p2p_answer":
 		if msg.To == "" {
@@ -629,9 +1080,18 @@ func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, conn *ws.Conn,
 		}
 		punchAt := now.Add(250 * time.Millisecond).UnixMilli()
 		h.mu.Lock()
-		cb := h.getOrCreateClusterLocked(clusterID, now)
+		cb, ok := h.clusters[clusterID]
+		if !ok {
+			h.mu.Unlock()
+			return
+		}
+		ansPeer := cb.peers[nodeID]
+		if ansPeer == nil || ansPeer.signalConn != pc {
+			h.mu.Unlock()
+			return
+		}
 		cb.p2pAnswers.Add(1)
-		ansPeer := h.getOrCreatePeerLocked(cb, nodeID, tier, now)
+		ansPeer.touchLastSeen(nowMs)
 		if len(msg.LANAddrs) > 0 {
 			ansPeer.info.LANAddrs = msg.LANAddrs
 		}
@@ -642,7 +1102,7 @@ func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, conn *ws.Conn,
 			ansPeer.info.NATType = msg.NATType
 		}
 		initPeer := cb.peers[msg.To]
-		var initConn *ws.Conn
+		var initConn *peerConn
 		var initLAN []string
 		var initRefl, initNAT string
 		if initPeer != nil {
@@ -656,17 +1116,7 @@ func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, conn *ws.Conn,
 		ansNAT := ansPeer.info.NATType
 		h.mu.Unlock()
 
-		if initConn == nil {
-			_ = h.sendSignalJSON(conn, SignalMsg{
-				Type:      "p2p_unavailable",
-				From:      msg.To,
-				SessionID: msg.SessionID,
-				Reason:    "initiator_offline",
-			})
-			return
-		}
-
-		_ = h.sendSignalJSON(initConn, SignalMsg{
+		if initConn == nil || !h.enqueueSignalJSON(initConn, SignalMsg{
 			Type:         "p2p_answer",
 			From:         nodeID,
 			To:           msg.To,
@@ -675,9 +1125,17 @@ func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, conn *ws.Conn,
 			ReflexiveUDP: ansRefl,
 			NATType:      ansNAT,
 			ServerTimeMs: nowMs,
-		})
+		}) {
+			h.enqueueSignalJSON(pc, SignalMsg{
+				Type:      "p2p_unavailable",
+				From:      msg.To,
+				SessionID: msg.SessionID,
+				Reason:    "initiator_offline",
+			})
+			return
+		}
 		cb.p2pPunchesIssued.Add(1)
-		_ = h.sendSignalJSON(initConn, SignalMsg{
+		h.enqueueSignalJSON(initConn, SignalMsg{
 			Type:         "p2p_punch",
 			From:         nodeID,
 			To:           msg.To,
@@ -688,7 +1146,7 @@ func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, conn *ws.Conn,
 			PunchAtMs:    punchAt,
 			ServerTimeMs: nowMs,
 		})
-		_ = h.sendSignalJSON(conn, SignalMsg{
+		h.enqueueSignalJSON(pc, SignalMsg{
 			Type:         "p2p_punch",
 			From:         msg.To,
 			To:           nodeID,
@@ -702,12 +1160,20 @@ func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, conn *ws.Conn,
 
 	case "path_state":
 		h.mu.Lock()
-		cb := h.getOrCreateClusterLocked(clusterID, now)
-		p := h.getOrCreatePeerLocked(cb, nodeID, tier, now)
+		cb, ok := h.clusters[clusterID]
+		if !ok {
+			h.mu.Unlock()
+			return
+		}
+		p := cb.peers[nodeID]
+		if p == nil || p.signalConn != pc {
+			h.mu.Unlock()
+			return
+		}
 		if msg.PathMode != "" {
 			p.info.PathMode = msg.PathMode
 		}
-		p.info.LastSeen = nowMs
+		p.touchLastSeen(nowMs)
 		h.mu.Unlock()
 		if msg.PathMode == "p2p" {
 			cb.p2pActiveCount.Add(1)
@@ -715,11 +1181,19 @@ func (h *Hub) handleSignalMessage(clusterID, nodeID, tier string, conn *ws.Conn,
 
 	case "relay_fallback":
 		h.mu.Lock()
-		cb := h.getOrCreateClusterLocked(clusterID, now)
+		cb, ok := h.clusters[clusterID]
+		if !ok {
+			h.mu.Unlock()
+			return
+		}
+		p := cb.peers[nodeID]
+		if p == nil || p.signalConn != pc {
+			h.mu.Unlock()
+			return
+		}
 		cb.relayFallbacks.Add(1)
-		p := h.getOrCreatePeerLocked(cb, nodeID, tier, now)
 		p.info.PathMode = "relay"
-		p.info.LastSeen = nowMs
+		p.touchLastSeen(nowMs)
 		h.mu.Unlock()
 	}
 }
@@ -731,7 +1205,8 @@ func (h *Hub) ServeRelay(clusterID, nodeID, tier string, conn *ws.Conn) {
 func (h *Hub) ServeRelayWithIP(clusterID, nodeID, tier, observedIP string, conn *ws.Conn) {
 	now := h.now()
 	nowMs := now.UnixMilli()
-	var oldConn *ws.Conn
+	pc := newPeerConn(conn, h.limits.SendQueueSize, h.limits.MaxSendQueueBytes, clusterID, nodeID, "relay", observedIP)
+	var oldPC *peerConn
 	h.mu.Lock()
 	cb := h.getOrCreateClusterLocked(clusterID, now)
 	_, exists := cb.peers[nodeID]
@@ -747,8 +1222,8 @@ func (h *Hub) ServeRelayWithIP(clusterID, nodeID, tier, observedIP string, conn 
 		return
 	}
 	p := h.getOrCreatePeerLocked(cb, nodeID, tier, now)
-	oldConn = p.relayConn
-	p.relayConn = conn
+	oldPC = p.relayConn
+	p.relayConn = pc
 	p.info.RelayOnline = true
 	if observedIP != "" {
 		p.info.ObservedIP = observedIP
@@ -756,24 +1231,43 @@ func (h *Hub) ServeRelayWithIP(clusterID, nodeID, tier, observedIP string, conn 
 	if p.info.PathMode == "" || p.info.PathMode == "init" {
 		p.info.PathMode = "relay"
 	}
-	p.info.LastSeen = nowMs
+	p.touchLastSeen(nowMs)
 	guard := p.guard
 	clusterLimiter := cb.clusterLimiter
 	h.mu.Unlock()
 
-	if oldConn != nil && oldConn != conn {
-		_ = oldConn.Close()
-	}
-
+	// Install cleanup defer immediately after registering pc so no exit path can leak state.
 	defer func() {
-		h.cleanupPeer(clusterID, nodeID, conn, false)
-		_ = conn.Close()
+		h.cleanupPeer(clusterID, nodeID, pc, false)
+		pc.close()
+		log.Printf("neo-relay ws disconnect cluster=%s node=%s endpoint=relay remote_ip=%s duration=%s reason=%s",
+			clusterID, nodeID, observedIP, time.Since(pc.connectedAt).Round(time.Millisecond), pc.disconnectReason())
 	}()
 
+	go pc.writeLoop(h.limits.PingInterval)
+
+	// Evict oldConn asynchronously with Close Code 4001 so a stalled oldConn never freezes newConn.
+	if oldPC != nil && oldPC != pc {
+		log.Printf("neo-relay ws replace cluster=%s node=%s endpoint=relay remote_ip=%s old_remote_ip=%s old_duration=%s code=4001",
+			clusterID, nodeID, observedIP, oldPC.observedIP, time.Since(oldPC.connectedAt).Round(time.Millisecond))
+		go oldPC.closeWithCode(4001, "replaced by newer connection")
+	}
+
+	log.Printf("neo-relay ws connect cluster=%s node=%s endpoint=relay remote_ip=%s tier=%s",
+		clusterID, nodeID, observedIP, tier)
+
+	conn.SetReadIdleTimeout(h.limits.ReadIdleTimeout)
+
 	for {
-		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		op, raw, err := conn.ReadMessage()
 		if err != nil {
+			if errors.Is(err, ws.ErrFrameTooBig) {
+				log.Printf("neo-relay ws frame too big cluster=%s node=%s endpoint=relay remote_ip=%s duration=%s code=1009",
+					clusterID, nodeID, observedIP, time.Since(pc.connectedAt).Round(time.Millisecond))
+				pc.closeWithCode(1009, "frame too big")
+				return
+			}
+			pc.recordReadError(err)
 			return
 		}
 		if op != ws.OpBinary {
@@ -783,16 +1277,39 @@ func (h *Hub) ServeRelayWithIP(clusterID, nodeID, tier, observedIP string, conn 
 		if err != nil {
 			continue
 		}
+
+		// Fence: verify pc is still the active relayConn before mutating PeerInfo or forwarding.
+		h.mu.RLock()
+		var activePeer *peerEntry
+		if curCluster, ok := h.clusters[clusterID]; ok {
+			if cur := curCluster.peers[nodeID]; cur != nil && cur.relayConn == pc {
+				activePeer = cur
+			}
+		}
+		h.mu.RUnlock()
+		if activePeer == nil {
+			pc.closeWithCode(4001, "replaced by newer connection")
+			return
+		}
+
+		curNow := h.now()
+		curNowMs := curNow.UnixMilli()
+
 		if frame.Flags == FlagPing {
-			_ = conn.WriteBinary(EncodeRelayFrame(RelayFrame{
+			activePeer.touchLastSeen(curNowMs)
+			h.enqueueBinary(pc, EncodeRelayFrame(RelayFrame{
 				Flags: FlagPong,
 				SrcID: "neo-relay",
 				DstID: nodeID,
 			}))
 			continue
 		}
+		if frame.Flags == FlagPong {
+			activePeer.touchLastSeen(curNowMs)
+			continue
+		}
 		if frame.SrcID != nodeID {
-			_ = conn.WriteBinary(EncodeRelayFrame(RelayFrame{
+			h.enqueueBinary(pc, EncodeRelayFrame(RelayFrame{
 				Flags:   FlagErrSpoofed,
 				SrcID:   "neo-relay",
 				DstID:   nodeID,
@@ -801,14 +1318,15 @@ func (h *Hub) ServeRelayWithIP(clusterID, nodeID, tier, observedIP string, conn 
 			continue
 		}
 
-		curNow := h.now()
-		allowed, _, triggeredNow := guard.allowAndRecord(curNow, len(raw))
+		activePeer.touchLastSeen(curNowMs)
+
+		allowed, _, triggeredNow := guard.allowAndRecord(curNow, len(raw), clusterLimiter)
 		if triggeredNow {
 			cb.penaltyTriggers.Add(1)
 		}
-		if !allowed || !clusterLimiter.allowAt(curNow, len(raw)) {
+		if !allowed {
 			cb.rateLimitedDrops.Add(1)
-			_ = conn.WriteBinary(EncodeRelayFrame(RelayFrame{
+			h.enqueueBinary(pc, EncodeRelayFrame(RelayFrame{
 				Flags:   FlagErrRate,
 				SrcID:   "neo-relay",
 				DstID:   nodeID,
@@ -818,16 +1336,25 @@ func (h *Hub) ServeRelayWithIP(clusterID, nodeID, tier, observedIP string, conn 
 		}
 
 		h.mu.RLock()
-		var dstConn *ws.Conn
+		var dstConn *peerConn
+		stillActive := false
 		if curCluster, ok := h.clusters[clusterID]; ok {
-			if dst := curCluster.peers[frame.DstID]; dst != nil {
-				dstConn = dst.relayConn
+			if cur := curCluster.peers[nodeID]; cur != nil && cur.relayConn == pc {
+				stillActive = true
+				if dst := curCluster.peers[frame.DstID]; dst != nil {
+					dstConn = dst.relayConn
+				}
 			}
 		}
 		h.mu.RUnlock()
 
+		if !stillActive {
+			pc.closeWithCode(4001, "replaced by newer connection")
+			return
+		}
+
 		if dstConn == nil {
-			_ = conn.WriteBinary(EncodeRelayFrame(RelayFrame{
+			h.enqueueBinary(pc, EncodeRelayFrame(RelayFrame{
 				Flags:   FlagErrOffline,
 				SrcID:   "neo-relay",
 				DstID:   nodeID,
@@ -836,8 +1363,11 @@ func (h *Hub) ServeRelayWithIP(clusterID, nodeID, tier, observedIP string, conn 
 			continue
 		}
 
-		if err := dstConn.WriteBinary(raw); err != nil {
-			_ = conn.WriteBinary(EncodeRelayFrame(RelayFrame{
+		if ok, full := dstConn.trySend(ws.OpBinary, raw); !ok {
+			if full {
+				h.evictQueueOverflow(dstConn)
+			}
+			h.enqueueBinary(pc, EncodeRelayFrame(RelayFrame{
 				Flags:   FlagErrOffline,
 				SrcID:   "neo-relay",
 				DstID:   nodeID,
@@ -850,25 +1380,37 @@ func (h *Hub) ServeRelayWithIP(clusterID, nodeID, tier, observedIP string, conn 
 	}
 }
 
-func (h *Hub) cleanupPeer(clusterID, nodeID string, conn *ws.Conn, isSignal bool) {
+func (h *Hub) cleanupPeer(clusterID, nodeID string, pc *peerConn, isSignal bool) {
 	now := h.now()
+	var notifyTargets []*peerConn
+
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	curCluster, ok := h.clusters[clusterID]
 	if !ok {
+		h.mu.Unlock()
 		return
 	}
+	relayDropped := false
 	if cur, ok := curCluster.peers[nodeID]; ok {
-		if isSignal && cur.signalConn == conn {
+		if isSignal && cur.signalConn == pc {
 			cur.signalConn = nil
 			cur.info.SignalOnline = false
 		}
-		if !isSignal && cur.relayConn == conn {
+		if !isSignal && cur.relayConn == pc {
 			cur.relayConn = nil
 			cur.info.RelayOnline = false
+			relayDropped = true
 		}
 		if cur.signalConn == nil && cur.relayConn == nil {
 			delete(curCluster.peers, nodeID)
+		}
+	}
+	if relayDropped {
+		for otherID, otherPeer := range curCluster.peers {
+			if otherID == nodeID || otherPeer.signalConn == nil {
+				continue
+			}
+			notifyTargets = append(notifyTargets, otherPeer.signalConn)
 		}
 	}
 	// Prune only idle+expired traffic guards; active penalties survive disconnects!
@@ -880,6 +1422,50 @@ func (h *Hub) cleanupPeer(clusterID, nodeID string, conn *ws.Conn, isSignal bool
 	if len(curCluster.peers) == 0 && len(curCluster.traffic) == 0 {
 		delete(h.clusters, clusterID)
 	}
+	h.mu.Unlock()
+
+	if len(notifyTargets) > 0 {
+		payload, err := json.Marshal(SignalMsg{
+			Type:   "peer_offline",
+			NodeID: nodeID,
+		})
+		if err == nil {
+			for _, target := range notifyTargets {
+				if ok, full := target.trySend(ws.OpText, payload); !ok && full {
+					h.evictQueueOverflow(target)
+				}
+			}
+		}
+	}
+}
+
+func (h *Hub) evictQueueOverflow(pc *peerConn) {
+	if !pc.evicted.CompareAndSwap(false, true) {
+		return
+	}
+	log.Printf("neo-relay ws evict cluster=%s node=%s endpoint=%s remote_ip=%s duration=%s queued_bytes=%d reason=send_queue_overflow",
+		pc.clusterID, pc.nodeID, pc.endpoint, pc.observedIP, time.Since(pc.connectedAt).Round(time.Millisecond), pc.queuedBytes.Load())
+	go pc.closeWithCode(1008, "send queue overflow")
+}
+
+func (h *Hub) enqueueSignalJSON(pc *peerConn, msg SignalMsg) bool {
+	b, err := json.Marshal(msg)
+	if err != nil {
+		return false
+	}
+	ok, full := pc.trySend(ws.OpText, b)
+	if !ok && full {
+		h.evictQueueOverflow(pc)
+	}
+	return ok
+}
+
+func (h *Hub) enqueueBinary(pc *peerConn, raw []byte) bool {
+	ok, full := pc.trySend(ws.OpBinary, raw)
+	if !ok && full {
+		h.evictQueueOverflow(pc)
+	}
+	return ok
 }
 
 func (h *Hub) getOrCreateClusterLocked(clusterID string, now time.Time) *clusterBucket {
@@ -920,11 +1506,12 @@ func (h *Hub) getOrCreatePeerLocked(cb *clusterBucket, nodeID, tier string, now 
 		},
 		guard: guard,
 	}
+	p.lastSeenMs.Store(nowMs)
 	cb.peers[nodeID] = p
 	return p
 }
 
-func (h *Hub) sendSignalJSON(conn *ws.Conn, msg SignalMsg) error {
+func sendSignalJSONDirect(conn *ws.Conn, msg SignalMsg) error {
 	b, err := json.Marshal(msg)
 	if err != nil {
 		return err

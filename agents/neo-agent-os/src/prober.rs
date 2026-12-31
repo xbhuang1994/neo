@@ -2,6 +2,29 @@ use crate::mcp::McpSummary;
 use crate::policy::Policy;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::OnceLock;
+
+struct StaticHostInfo {
+    os: String,
+    arch: String,
+    hostname: String,
+    total_ram_mb: u64,
+    cpus: usize,
+}
+
+static STATIC_HOST_INFO: OnceLock<StaticHostInfo> = OnceLock::new();
+
+fn static_host_info() -> &'static StaticHostInfo {
+    STATIC_HOST_INFO.get_or_init(|| StaticHostInfo {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        hostname: read_hostname_uncached(),
+        total_ram_mb: read_total_ram_mb_uncached(),
+        cpus: std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxSummary {
@@ -70,6 +93,15 @@ pub struct CapabilityManifest {
 pub struct CapabilityProber;
 
 impl CapabilityProber {
+    /// Pre-populates static host info (`hostname`, `ram_mb`, `os`, `arch`, `cpus`) on a blocking
+    /// thread pool so macOS `sysctl`/`hostname` subprocesses never run on a Tokio async worker.
+    pub async fn warm_cache() {
+        let _ = tokio::task::spawn_blocking(|| {
+            let _ = static_host_info();
+        })
+        .await;
+    }
+
     pub fn probe(
         policy: &Policy,
         device_id: &str,
@@ -95,13 +127,12 @@ impl CapabilityProber {
         uart_device: Option<&Path>,
         mcp_summary: Option<McpSummary>,
     ) -> CapabilityManifest {
-        let os = std::env::consts::OS.to_string();
-        let arch = std::env::consts::ARCH.to_string();
-        let cpus = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1);
-        let ram_mb = read_total_ram_mb();
-        let hostname = read_hostname();
+        let info = static_host_info();
+        let os = info.os.clone();
+        let arch = info.arch.clone();
+        let cpus = info.cpus;
+        let ram_mb = info.total_ram_mb;
+        let hostname = info.hostname.clone();
 
         let mut capabilities = vec![
             "exec".to_string(),
@@ -157,7 +188,7 @@ impl CapabilityProber {
     }
 }
 
-fn read_total_ram_mb() -> u64 {
+fn read_total_ram_mb_uncached() -> u64 {
     #[cfg(target_os = "linux")]
     {
         if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
@@ -192,6 +223,10 @@ fn read_total_ram_mb() -> u64 {
 }
 
 pub(crate) fn read_hostname() -> String {
+    static_host_info().hostname.clone()
+}
+
+fn read_hostname_uncached() -> String {
     #[cfg(target_os = "linux")]
     {
         if let Ok(h) = std::fs::read_to_string("/proc/sys/kernel/hostname") {

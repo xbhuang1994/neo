@@ -3,15 +3,8 @@ set -eu
 
 RELAY_URL="{{PUBLIC_URL}}"
 GITHUB_REPO="xbhuang1994/neo"
-ENROLL_CODE=""
-VER=""
-MODE="auto"
-UPGRADE=0
-UNINSTALL=0
-CLUSTER=""
-PURGE_WORKSPACE=0
-GITHUB_ONLY=0
-
+ENROLL_CODE="" VER="" MODE="auto" CLUSTER=""
+UPGRADE=0 UNINSTALL=0 PURGE_WORKSPACE=0 GITHUB_ONLY=0
 die() { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
 
 usage() {
@@ -85,17 +78,8 @@ fi
 command -v curl >/dev/null 2>&1 || die "curl is required"
 command -v tar >/dev/null 2>&1 || die "tar is required"
 
-case "$(uname -s)" in
-Linux)  OS_TAG="linux" ;;
-Darwin) OS_TAG="macos" ;;
-*)      die "unsupported OS: $(uname -s)" ;;
-esac
-
-case "$(uname -m)" in
-x86_64|amd64)  ARCH_TAG="x64" ;;
-aarch64|arm64) ARCH_TAG="arm64" ;;
-*)             die "unsupported architecture: $(uname -m)" ;;
-esac
+case "$(uname -s)" in Linux) OS_TAG="linux" ;; Darwin) OS_TAG="macos" ;; *) die "unsupported OS: $(uname -s)" ;; esac
+case "$(uname -m)" in x86_64|amd64) ARCH_TAG="x64" ;; aarch64|arm64) ARCH_TAG="arm64" ;; *) die "unsupported architecture: $(uname -m)" ;; esac
 
 if [ -z "$VER" ]; then
 	if [ "$GITHUB_ONLY" -eq 0 ] && [ -n "$RELAY_URL" ]; then
@@ -154,8 +138,24 @@ cp "$EXTRACTED" "$BIN_TMP" && chmod 755 "$BIN_TMP" && mv -f "$BIN_TMP" "$BIN"
 
 if [ "$UPGRADE" -eq 1 ]; then
 	printf 'Upgraded neo-agent-os to v%s at %s\n' "$VER" "$BIN" >&2
-	if [ -n "$CLUSTER" ] && [ "$OS_TAG" = "linux" ] && command -v systemctl >/dev/null 2>&1; then
-		[ "$(id -u)" -eq 0 ] && systemctl restart "neo-agent-os@${CLUSTER}.service" 2>/dev/null || systemctl --user restart "neo-agent-os-${CLUSTER}.service" 2>/dev/null || true
+	if [ "$OS_TAG" = "linux" ]; then
+		RESTARTED=0
+		if [ -n "$CLUSTER" ] && command -v systemctl >/dev/null 2>&1; then
+			if [ "$(id -u)" -eq 0 ] && systemctl restart "neo-agent-os@${CLUSTER}.service" 2>/dev/null; then RESTARTED=1
+			elif systemctl --user restart "neo-agent-os-${CLUSTER}.service" 2>/dev/null; then RESTARTED=1; fi
+		fi
+		if [ "$RESTARTED" -eq 0 ]; then
+			for pf in "${HOME:-}"/.config/neo-agent/${CLUSTER:-*}/agent.pid; do
+				[ -f "$pf" ] || continue
+				d="$(dirname "$pf")"; p="$(tr -d ' \t\r\n' <"$pf" 2>/dev/null || true)"
+				case "$p" in ''|*[!0-9]*) continue ;; esac; [ "$p" -gt 1 ] || continue
+				if [ ! -d /proc ] || { [ -r "/proc/$p/cmdline" ] && tr '\000' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q 'neo-agent-os'; }; then
+					kill "$p" 2>/dev/null || true
+					for i in 1 2 3 4 5; do kill -0 "$p" 2>/dev/null || break; sleep 1; done
+				fi
+				if [ -x "$d/start.sh" ]; then mkdir -p "$d/logs"; nohup "$d/start.sh" >>"$d/logs/agent.log" 2>&1 </dev/null & printf '%s\n' "$!" >"$pf"; fi
+			done
+		fi
 	elif [ -n "$CLUSTER" ] && [ "$OS_TAG" = "macos" ] && command -v launchctl >/dev/null 2>&1; then
 		launchctl kickstart -k "gui/$(id -u)/cn.1inch.neo.agent.${CLUSTER}" 2>/dev/null || true
 	fi

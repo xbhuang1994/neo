@@ -389,7 +389,9 @@ export async function wechatConnect(app: AppContext, state: WeChatState): Promis
     if (qrResult.ok) {
       state.set("waiting", "使用微信扫码并确认授权。");
       state.qr = qrResult.url;
-      state.loginTask = wechatLogin(app, state, id, qrResult.id, controller.signal);
+      state.loginTask = wechatLogin(app, state, id, qrResult.id, controller.signal).catch((error) => {
+        console.error(`[neo-agent] 微信登录任务异常：${errorText(error)}`);
+      });
     } else if (qrResult.aborted) {
       state.login = undefined;
     } else {
@@ -597,16 +599,41 @@ function wechatMonitor(app: AppContext, state: WeChatState, account: Account): v
     const poll = (async () => {
       try {
         await wechatPoll(app, state, account, controller.signal);
+      } catch (error) {
+        if (!isAbortedError(error, controller.signal)) {
+          console.error(`[neo-agent] 微信长轮询异常退出：${errorText(error)}`);
+        }
       } finally {
         typingController.abort();
       }
     })();
-    const typing = wechatTypingLoop(app, state.protocol, account, typingController.signal);
-    await Promise.all([poll, typing]);
-    if (state.monitor !== undefined && state.monitor.id === id) {
-      state.monitor = undefined;
+    const typing = (async () => {
+      while (!typingController.signal.aborted) {
+        try {
+          await wechatTypingLoop(app, state.protocol, account, typingController.signal);
+          return;
+        } catch (error) {
+          if (isAbortedError(error, typingController.signal)) {
+            return;
+          }
+          console.error(`[neo-agent] 微信输入状态循环异常：${errorText(error)}`);
+          const slept = await sleepOrAbort(state.protocol.paceMs, typingController.signal);
+          if (!slept) {
+            return;
+          }
+        }
+      }
+    })();
+    try {
+      await Promise.all([poll, typing]);
+    } finally {
+      if (state.monitor !== undefined && state.monitor.id === id) {
+        state.monitor = undefined;
+      }
     }
-  })();
+  })().catch((error) => {
+    console.error(`[neo-agent] 微信后台监听任务异常：${errorText(error)}`);
+  });
 }
 
 function intField(obj: Record<string, unknown>, name: string): number {
@@ -622,8 +649,15 @@ async function wechatPoll(
   signal: AbortSignal,
 ): Promise<void> {
   const protocol = state.protocol;
-  const savedCursor = app.store.get<unknown>(CURSOR);
-  let cursor = typeof savedCursor === "string" ? savedCursor : "";
+  let cursor = "";
+  try {
+    const savedCursor = app.store.get<unknown>(CURSOR);
+    if (typeof savedCursor === "string") {
+      cursor = savedCursor;
+    }
+  } catch (error) {
+    console.error(`[neo-agent] 读取微信游标失败，将从空游标继续：${errorText(error)}`);
+  }
   let timeoutMs = 35_000;
   let failures = 0;
 

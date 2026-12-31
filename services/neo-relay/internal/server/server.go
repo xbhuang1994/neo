@@ -41,7 +41,7 @@ func New(cfg Config, h *hub.Hub) *Server {
 		cfg.PunchTimeoutMs = 2500
 	}
 	if cfg.MaxFrameBytes <= 0 {
-		cfg.MaxFrameBytes = 1 << 20
+		cfg.MaxFrameBytes = 8 << 20
 	}
 	enrollStore := cfg.EnrollStore
 	if enrollStore == nil {
